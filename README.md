@@ -5,17 +5,17 @@ Authentication for [Eider](https://github.com/klxdev/eider-lang) programs (eider
 | module | what it is |
 |---|---|
 | `auth.jwt` | JSON Web Tokens: compact JWS (RFC 7515), claims (RFC 7519), JWK and JWK Sets (RFC 7517), sign and verify |
-| `auth.password` | password hashing: PBKDF2-HMAC-SHA256 in the PHC string format, `verify`, `needs_rehash` |
+| `auth.password` | password hashing: PBKDF2-HMAC-SHA256 or scrypt in the PHC string format, `verify`, `needs_rehash` |
 | `auth.oauth` | an OAuth 2.0 client: authorization code grant with PKCE (RFC 6749, RFC 7636), refresh |
 | `auth.oidc` | OpenID Connect: discovery, the provider's keys with a cache, ID token validation (Core 3.1.3.7) |
 | `auth.httpfetch` | the HTTP calls of `oauth` and `oidc` through eider-http's client |
 | `auth` | `Secret` (bytes that do not print), strict base64url, constant-time comparison, random tokens |
 
 Every primitive (HMAC, RSA, ECDSA, Ed25519, SHA-2, random bytes, constant-time comparison) is the
-toolchain's `crypto` package over its libcrypto backend. Nothing here implements one. The one
-construction built in this package is the PBKDF2 loop over the backend's HMAC (see "Password hashing").
+toolchain's `crypto` package over its libcrypto backend, PBKDF2 and scrypt included since 0.10.1.
+Nothing here implements one.
 
-Status: version 0.10.0, the first. It has had no outside review or audit, and it has not been run
+Status: version 0.10.1 (CHANGELOG.md). It needs Eider 0.10.3 or newer (see "Using it"). It has had no outside review or audit, and it has not been run
 against a real identity provider: the OAuth and OpenID Connect tests use a provider that is a function
 in the test. Read "Not guaranteed, not implemented" before relying on it.
 
@@ -30,13 +30,23 @@ eider.toml:
 ```toml
 [deps.auth]
 git = "https://github.com/klxdev/eider-auth.git"
-version = "0.10.0"
+version = "0.10.1"
 uses = ["clock", "fs", "io", "net", "threads"]     # "io" alone if you use only auth.jwt and auth.password
 
 [deps.crypto]
 toolchain = true
 uses = ["io"]
 ```
+
+eider-auth 0.10.1 needs Eider 0.10.3 or newer: `auth.password` calls `crypto.pbkdf2` and
+`crypto.scrypt`, which the toolchain's crypto package has from 0.10.3 on. eider.toml cannot say so:
+its `eider = "0.10"` names a MAJOR.MINOR series, and a toolchain accepts no patch version there
+(`eider = ">=0.10.3"` is refused by every 0.10 toolchain, E0811). So Eider 0.10.0 to 0.10.2 do not
+answer with E0811 but with ``error[E0112]: unknown function `crypto.pbkdf2` `` (and `crypto.scrypt`,
+`crypto.scrypt_supported`) in password.ei; the source lines the error shows say "needs Eider 0.10.3
+or newer". With an older toolchain, upgrade it (`eider toolchain install 0.10`) or stay on eider-auth
+0.10.0. This package's own scripts check the toolchain's version and say it in words
+(`scripts/env.sh`).
 
 The examples below are the functions of `tests/readme_test.ei`, word for word; that test compiles and
 runs them. `lit(s)` is `s.bytes()`.
@@ -141,34 +151,94 @@ fn upgrade(pw: List[u8], stored: List[u8]) -> Option[List[u8]] uses io {
 }
 ```
 
-The algorithm is PBKDF2-HMAC-SHA256 (RFC 8018 section 5.2) with 600,000 iterations, a 16-byte random
-salt and a 32-byte hash. Why this one: the crypto package of Eider 0.10 has no Argon2id, no scrypt, no
-bcrypt and no PBKDF2 call. It has HMAC-SHA256, and PBKDF2 is a loop over HMAC, so the loop is written
-here and every HMAC is the backend's. 600,000 is the figure of the OWASP Password Storage Cheat Sheet
-for PBKDF2-HMAC-SHA256 (read in December 2026).
+`hash` makes a PBKDF2-HMAC-SHA256 hash (RFC 8018 section 5.2) with 600,000 iterations, a 16-byte
+random salt and a 32-byte hash, as in 0.10.0; strings stored by 0.10.0 verify unchanged. 600,000 is
+the figure of the OWASP Password Storage Cheat Sheet for PBKDF2-HMAC-SHA256 (read in December 2026).
 
-What that means:
+Since 0.10.1 there is also scrypt (RFC 7914), the memory-hard choice:
 
-- PBKDF2 is not memory-hard. An attacker with GPUs or ASICs tests guesses far more cheaply than
-  against Argon2id or scrypt. This is the weakest of the choices OWASP lists, used because it is the
-  only one that can be built from what the crypto package has.
-- The loop in Eider costs about three times a native PBKDF2: 0.6 s per hash on the machine this was
-  written on, where OpenSSL's own PBKDF2 takes about 0.2 s. An attacker uses the native one. A login
-  therefore costs the server about 0.6 s of one core: rate-limit logins, or they are a way to load
-  the server.
-- When the crypto package gains Argon2id or scrypt, this module should add it; `needs_rehash` is
-  there so that stored hashes move over at the next login.
+```eider
+fn register_scrypt(pw: List[u8]) -> Result[List[u8], password.Error] uses io {
+    // "$scrypt$ln=17,r=8,p=1$<salt>$<hash>"; Err(Unsupported) on a backend without scrypt
+    password.hash_scrypt(pw, password.scrypt_params())
+}
 
-The format is the PHC string format: `$pbkdf2-sha256$i=<iterations>$<salt>$<hash>`, salt and hash in
-standard base64 without padding. Parsing is strict (exactly these fields, no leading zeros, no padding,
-no unused bits; 1,000 to 10,000,000 iterations, salt 16 to 64 bytes, hash 16 to 64 bytes). Other
-formats (`$argon2id$`, `$2b$`, passlib's `$pbkdf2-sha256$29000$...`) are `Err(Unsupported)` or
-`Err(Malformed)`: hashes from another system cannot be verified by this version.
+fn login_scrypt(pw: List[u8], stored: Option[List[u8]]) -> bool {
+    match stored {
+        Some(s) => match password.verify(pw, s) {            // a PBKDF2 hash or a scrypt one
+            Ok(same) => same
+            Err(_) => false
+        }
+        None => password.verify_dummy_scrypt(pw, password.scrypt_params())
+    }
+}
+
+fn upgrade_scrypt(pw: List[u8], stored: List[u8]) -> Option[List[u8]] uses io {
+    // after a successful login: PBKDF2 hashes and weaker scrypt hashes move to the current parameters
+    if !password.scrypt_available() { return None }
+    if !password.needs_rehash_scrypt(stored, password.scrypt_params()) { return None }
+    match password.hash_scrypt(pw, password.scrypt_params()) {
+        Ok(h) => Some(h)
+        Err(_) => None
+    }
+}
+```
+
+`scrypt_params()` is N = 2^17, r = 8, p = 1 (`ln=17`: 128 MiB a hash), the first of the scrypt
+settings of the same OWASP sheet, with a 16-byte salt and a 32-byte hash. The sheet's others trade
+memory for passes and are given as equal in defense: N = 2^16 with p = 2 (64 MiB), 2^15 with p = 3,
+2^14 with p = 5, 2^13 with p = 10 (8 MiB), all with r = 8: `password.ScryptParams(16, 8, 2, 16, 32)`
+and so on.
+
+### Limitations: which one, and what neither is
+
+- **scrypt where you can.** It is memory-hard: every guess needs the 128 MiB, which is what makes
+  guessing on GPUs and ASICs expensive. The OWASP sheet puts it second, after Argon2id, and PBKDF2
+  last, for when FIPS-140 compliance is required. The price is the server's: 128 MiB and about
+  0.3 s of one core for each login being checked (measured with the OpenSSL 3.5 backend on the
+  machine this was written on), so limit how many are checked at once and rate-limit logins, or they
+  are a way to exhaust the server's memory. With less memory to spare, take one of the smaller
+  settings above.
+- **PBKDF2 for the rest.** It is not memory-hard: an attacker with GPUs or ASICs tests guesses far
+  more cheaply than against scrypt, and it is the weakest of the choices OWASP lists. Use it when
+  the backend has no scrypt (LibreSSL), when the backend runs as a FIPS module (scrypt is not a
+  FIPS-approved algorithm and the backend refuses it; PBKDF2 is approved), or when the machine cannot
+  give a login the memory. `password.scrypt_available()` says whether the linked backend has scrypt;
+  without it `hash_scrypt` and `verify` of a scrypt hash are `Err(Unsupported)`, so do not store
+  scrypt hashes in a database that a program on such a backend must also check.
+- **PBKDF2 is now the backend's own** (`crypto.pbkdf2`, Eider 0.10.3): 0.07 s for the 600,000
+  iterations on that machine. 0.10.0 ran the loop in Eider, an HMAC call per iteration, and took
+  0.6 s, so the defender paid about nine times what an attacker's native implementation pays per
+  guess. The bytes are the same.
+- **No Argon2id**, which OWASP lists first. Of the libraries behind the toolchain's crypto package
+  only OpenSSL (3.2 and later) has it; AWS-LC, the default backend, BoringSSL and LibreSSL do not,
+  the crypto package offers what its backends compute, and this library implements no primitive
+  itself. No bcrypt either.
+- **`hash` did not change its algorithm.** It makes PBKDF2 hashes as before; scrypt is chosen by
+  calling `hash_scrypt`. `verify` checks both kinds, so a database moves over one login at a time:
+  `needs_rehash_scrypt` is true for a PBKDF2 hash (and for a scrypt hash with less memory or less
+  work than asked for), `needs_rehash` is true for a scrypt hash. During the move a login takes the
+  time of that user's own hash, 0.07 s or 0.3 s, so the response time tells which kind a user has
+  (not whether the password was close); `verify_dummy` and `verify_dummy_scrypt` each match one
+  kind, and the one to call for an unknown user is that of the new hashes.
+- **A stored hash decides how much work `verify` does**, so what it may ask for is bounded, and a
+  string beyond the bounds is `Err(Unsupported)` before anything is computed: PBKDF2 up to
+  10,000,000 iterations (a new hash: 1,000 or more); scrypt up to `ln=18`, r and p up to 16, r * N up to 2^21 (256 MiB) and
+  r * N * p up to 2^22. The costliest hash of either kind takes a little over a second on that
+  machine. `hash_scrypt` refuses the same parameters, and `ln` below 10.
+
+The format is the PHC string format: `$pbkdf2-sha256$i=<iterations>$<salt>$<hash>` and
+`$scrypt$ln=<log2 N>,r=<r>,p=<p>$<salt>$<hash>`, salt and hash in standard base64 without padding.
+Parsing is strict (exactly these fields in this order, no leading zeros, no padding, no unused bits;
+the bounds above; salt 16 to 64 bytes for a new hash and 8 to 64 for a stored one, hash 16 to 64
+bytes). Other formats (`$argon2id$`, `$2b$`, passlib's `$pbkdf2-sha256$29000$...`, crypt(3)'s `$7$`
+scrypt) are `Err(Unsupported)` or `Err(Malformed)`: of the hashes of another system only those in
+these two forms can be verified.
 
 `verify` compares the derived bytes with the stored ones in constant time. Its running time depends
-on the iteration count and lengths in the stored string, not on the password. A string that does not
-parse returns at once. Passwords are 1 to 4096 bytes and are hashed as given (no Unicode
-normalization, NUL bytes included).
+on the algorithm, the costs and the lengths in the stored string, not on the password. A string that
+does not parse or is beyond the bounds returns at once. Passwords are 1 to 4096 bytes and are hashed
+as given (no Unicode normalization, NUL bytes included).
 
 ### OAuth 2.0 and OpenID Connect
 
@@ -282,8 +352,10 @@ JWT:
 - `parse_jwks` skips keys it cannot use (an unknown `kty`, curve or `alg`, a `use` other than `sig`,
   `oct` unless `allow_oct`) without reporting them. A key with private parameters is an error.
 
-Password hashing: see above (not memory-hard, slower than native). No pepper, no strength rules, no
-breach check, no other formats.
+Password hashing: see "Limitations" above (no Argon2id; scrypt only where the backend has it; PBKDF2
+is not memory-hard). No pepper, no strength rules, no breach check, no other formats. The scrypt
+code was run with the OpenSSL 3.5 backend only, and with its FIPS provider for the case without
+scrypt; not with AWS-LC, BoringSSL or LibreSSL.
 
 OAuth 2.0 and OpenID Connect:
 
@@ -319,6 +391,15 @@ OAuth 2.0 and OpenID Connect:
 - `tests/password_test.ei` (70 lines): PBKDF2-HMAC-SHA256 against RFC 7914 section 11 (the two
   vectors that are plain PBKDF2) and against Python's `hashlib` (including a 600,000-iteration PHC
   string), salts, limits, strict parsing, `needs_rehash`.
+- `tests/password_scrypt_test.ei` (164 lines): scrypt against RFC 7914 section 12 (the third vector
+  through `verify`; the second has a 4-byte salt and must be refused; the fourth needs 1 GiB and must
+  be refused), against Python's `hashlib.scrypt` and against `tests/scrypt_ref.py`, a scrypt written
+  out in Python that shares no code with a crypto library; 51 malformed strings; 21 stored hashes
+  whose costs are over the limits, which must all be refused within a quarter of a second together
+  (computing the first alone takes eight seconds); the parameters a new hash may have; a hash moved
+  from PBKDF2 to scrypt and back; `needs_rehash_scrypt`; PBKDF2 at the edges (empty password, empty
+  salt, 1024 bytes). On a backend without scrypt the test expects `Unsupported` wherever scrypt
+  would be computed and prints the same lines.
 - `tests/oidc_test.ei` (166 lines): discovery, the authorization request, 21 callbacks, the token
   endpoint with each client authentication and 10 broken responses, PKCE with another session's
   verifier, refresh with rotation, 40 logins against a provider that misbehaves in one way each
@@ -328,7 +409,8 @@ OAuth 2.0 and OpenID Connect:
 
 `tests/vectors.ei` is generated by `tests/gen_vectors.py` (the RFC values, keys and tokens made with
 the `openssl` command, PBKDF2 values from `hashlib`); the generated file is committed and the tests
-need neither Python nor openssl.
+need neither Python nor openssl. The scrypt strings are in `tests/password_scrypt_test.ei` itself, each
+with the command that made it.
 
 ## Developing
 
@@ -337,7 +419,7 @@ sh scripts/build.sh                 # fetch the dependencies, check every module
 sh scripts/test.sh                  # and run the tests
 ```
 
-The toolchain is the installed one or an eider-lang checkout (`EIDER_TOOLCHAIN=~/eider-lang`); the
+The toolchain (Eider 0.10.3 or newer) is the installed one or an eider-lang checkout (`EIDER_TOOLCHAIN=~/eider-lang`); the
 dependencies (eider-json, eider-http and what that needs) come from sibling checkouts when they are
 there (`scripts/env.sh`). The programs link the toolchain's crypto backend: AWS-LC by default, or
 `EIDER_CRYPTO=openssl` (with `EIDER_OPENSSL_INCLUDE` when the headers are not installed) for the
@@ -349,9 +431,9 @@ run with AWS-LC.
 ```
 auth.ei        Secret, b64url, ct_eq, random_token
 jwt.ei         JWS, JWT, JWK
-password.ei    PBKDF2-HMAC-SHA256, the PHC format
+password.ei    PBKDF2-HMAC-SHA256 and scrypt, the PHC format
 oauth.ei       the authorization code client, PKCE, the token endpoint
 oidc.ei        discovery, the JWK Set cache, ID token validation
 httpfetch.ei   oauth.Fetch over eider-http's client
-tests/         *_test.ei with their .out, vectors.ei, gen_vectors.py
+tests/         *_test.ei with their .out, vectors.ei, gen_vectors.py, scrypt_ref.py
 ```

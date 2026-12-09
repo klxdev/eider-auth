@@ -78,6 +78,33 @@ fn upgrade(pw: List[u8], stored: List[u8]) -> Option[List[u8]] uses io {
 }
 // README: end
 
+// README: password-scrypt
+fn register_scrypt(pw: List[u8]) -> Result[List[u8], password.Error] uses io {
+    // "$scrypt$ln=17,r=8,p=1$<salt>$<hash>"; Err(Unsupported) on a backend without scrypt
+    password.hash_scrypt(pw, password.scrypt_params())
+}
+
+fn login_scrypt(pw: List[u8], stored: Option[List[u8]]) -> bool {
+    match stored {
+        Some(s) => match password.verify(pw, s) {            // a PBKDF2 hash or a scrypt one
+            Ok(same) => same
+            Err(_) => false
+        }
+        None => password.verify_dummy_scrypt(pw, password.scrypt_params())
+    }
+}
+
+fn upgrade_scrypt(pw: List[u8], stored: List[u8]) -> Option[List[u8]] uses io {
+    // after a successful login: PBKDF2 hashes and weaker scrypt hashes move to the current parameters
+    if !password.scrypt_available() { return None }
+    if !password.needs_rehash_scrypt(stored, password.scrypt_params()) { return None }
+    match password.hash_scrypt(pw, password.scrypt_params()) {
+        Ok(h) => Some(h)
+        Err(_) => None
+    }
+}
+// README: end
+
 // README: oidc
 // Once, at start: read the provider's metadata. `p` holds the cache of its keys.
 fn connect(fetch: oauth.Fetch) -> Result[oidc.Provider, oidc.Error] {
@@ -161,4 +188,15 @@ fn main() uses io, clock {
         Ok(_) => print("oidc, a forged callback: logged in")
         Err(e) => print("oidc, a forged callback: {oidc.error_text(e)}")
     }
+
+    // the scrypt examples; on a backend without scrypt register_scrypt is Err(Unsupported), and the lines are the same
+    let scrypt_ok = match register_scrypt(pw) {
+        Ok(s2) => {
+            let moved = upgrade_scrypt(pw, stored).is_some() && upgrade_scrypt(pw, s2).is_none()
+            bytes.starts_with(s2, lit("$scrypt$ln=17,r=8,p=1$")) && login_scrypt(pw, Some(s2)) && !login_scrypt(lit("Tr0ub4dor&3"), Some(s2)) && moved
+        }
+        Err(_) => !password.scrypt_available() && upgrade_scrypt(pw, stored).is_none()
+    }
+    print("password, scrypt: registers, logs in, refuses another password, moves a PBKDF2 hash over: {scrypt_ok}")
+    print("password, scrypt: a PBKDF2 hash still logs in {login_scrypt(pw, Some(stored))}, unknown user {login_scrypt(pw, None)}")
 }

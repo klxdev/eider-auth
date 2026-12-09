@@ -1,8 +1,10 @@
 [package]
 name = "auth"
-version = "0.10.0"
+version = "0.10.1"
+# the series; within it this version needs Eider 0.10.3 or newer (crypto.pbkdf2, crypto.scrypt),
+# which `eider` cannot say: it takes MAJOR.MINOR, no patch (README, "Using it")
 eider = "0.10"
-description = "Authentication: JWT (JWS, JWK), PBKDF2 password hashing in PHC format, and an OAuth 2.0 / OpenID Connect client (authorization code with PKCE), on the toolchain's crypto package"
+description = "Authentication: JWT (JWS, JWK), PBKDF2 and scrypt password hashing in PHC format, and an OAuth 2.0 / OpenID Connect client (authorization code with PKCE), on the toolchain's crypto package"
 
 # JWT headers and claims, JWK sets, token responses and discovery documents; json is pure, so it
 # is granted nothing
@@ -18,7 +20,7 @@ git = "https://github.com/klxdev/eider-http.git"
 version = "0.10.0"
 uses = ["clock", "fs", "io", "net", "threads"]
 
-# the primitives (HMAC, RSA, ECDSA, Ed25519, SHA-2, randomness, constant-time compare): the
+# the primitives (HMAC, RSA, ECDSA, Ed25519, SHA-2, PBKDF2, scrypt, randomness, constant-time compare): the
 # toolchain's own package and its libcrypto backend
 [deps.crypto]
 toolchain = true

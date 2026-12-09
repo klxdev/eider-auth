@@ -11,8 +11,9 @@
 #   3. neither: exit 2, saying to install eider (install.sh).
 # Its VERSION must have the MAJOR.MINOR that eider.toml's `eider` names, which is this
 # package's own MAJOR.MINOR (VERSION): before 1.0 a MINOR may break compatibility, so each
-# library release goes with one toolchain series (CHANGELOG.md). Anything else exits 2 with
-# the reason. The compiler and eider-pkg then run as `ei <args>` and `eider_pkg <args>`:
+# library release goes with one toolchain series (CHANGELOG.md), and within it the toolchain must
+# be at least `need` below (a patch release that added what this package calls). Anything else
+# exits 2 with the reason. The compiler and eider-pkg then run as `ei <args>` and `eider_pkg <args>`:
 # through `eider` with EIDER_TOOLCHAIN set to that toolchain, or, without `eider` on the PATH
 # (case 1 only), the toolchain's own programs with EIDER_ROOT set as eider sets it.
 #
@@ -62,6 +63,14 @@ theirs=
 [ -f "$toolchain/VERSION" ] && theirs=$(tr -d ' \n' < "$toolchain/VERSION")
 [ -n "$theirs" ] || die "the toolchain at $toolchain has no VERSION (it is older than Eider 0.1.0); eider-$pkg_name $mine needs Eider $series.x"
 [ "${theirs%.*}" = "$series" ] || die "eider-$pkg_name $mine needs an Eider $series.x toolchain, but $toolchain ($chosen) is Eider $theirs; \`eider toolchain install $series\`, or use the eider-$pkg_name release made for Eider ${theirs%.*} (CHANGELOG.md)"
+# The oldest toolchain of the series this version builds with: auth.password calls crypto.pbkdf2
+# and crypto.scrypt, which packages/crypto has from 0.10.3 on. eider.toml cannot say it (`eider`
+# takes a MAJOR.MINOR or a range of them, no patch), and the compiler's own answer on an older
+# toolchain is "unknown function `crypto.pbkdf2`", so it is said here.
+need=0.10.3
+if [ "${theirs%.*}" = "${need%.*}" ] && [ "${theirs##*.}" -lt "${need##*.}" ] 2>/dev/null; then
+  die "eider-$pkg_name $mine needs Eider $need or newer (auth.password calls crypto.pbkdf2 and crypto.scrypt, new in $need), but $toolchain ($chosen) is Eider $theirs; \`eider toolchain install $series\`, or use eider-$pkg_name 0.10.0, the last version for Eider $theirs (CHANGELOG.md)"
+fi
 EIDER_TOOLCHAIN=$toolchain
 EIDER_ROOT=$toolchain
 export EIDER_TOOLCHAIN EIDER_ROOT

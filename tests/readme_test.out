@@ -10,3 +10,5 @@ oidc: discovery: no network in this test
 oidc: the browser goes to a URL of 328 bytes; pending printed: state <secret>, verifier <secret>
 oidc: request failed: no network in this test
 oidc, a forged callback: the state of the authorization response is not this session's
+password, scrypt: registers, logs in, refuses another password, moves a PBKDF2 hash over: true
+password, scrypt: a PBKDF2 hash still logs in true, unknown user false
