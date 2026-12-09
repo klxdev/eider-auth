@@ -1,0 +1,239 @@
+-- RFC 7515 Appendix A
+A.1 HS256 before exp: ok alg=HS256
+A.1 HS256 at exp: token expired
+A.1 HS256 at exp + 4, leeway 5: ok alg=HS256
+A.1 HS256 at exp + 5, leeway 5: token expired
+A.1 issuer joe: ok alg=HS256
+A.1 issuer Joe: wrong issuer
+A.1 claims: iss=joe exp=1300819380 is_root=true
+A.1 signed again gives the RFC's token: true
+A.2 RS256: ok alg=RS256
+A.2 RS256 after exp: token expired
+A.3 ES256: ok alg=ES256
+A.3 ES256 with the A.2 key: the algorithm does not fit the key
+A.4 ES512 (no P-521 in the crypto package): unsupported algorithm
+A.4 the P-521 JWK is skipped: true
+A.5 unsecured JWS, every algorithm accepted: unsupported algorithm
+Appendix E (crit, alg none): malformed token: crit is not supported
+A.2 private JWK as a verification key: error: an RSA JWK carries private key parameters
+-- RFC 7520 section 4
+4.1 RS256: ok alg=RS256 kid=bilbo.baggins@hobbiton.example payload=167 bytes
+4.2 PS384: ok alg=PS384 kid=bilbo.baggins@hobbiton.example payload=167 bytes
+4.2 PS384, only RS256 accepted: algorithm not in the accepted list
+4.3 ES512: unsupported algorithm
+4.3 the P-521 JWK is skipped: true
+4.4 HS256: ok alg=HS256 kid=018c0ae5-4d9b-471b-bfd6-eef314bc7037 payload=167 bytes
+4.4 payload starts: It’s a dangerous busi
+4.4 the oct JWK without allow_oct is skipped: true
+4.4 key pinned to HS256, token says HS512: the algorithm does not fit the key
+4.4 signed again gives the RFC's token: true
+4.5 detached payload: malformed token: an empty header or payload
+-- RFC 8037 Appendix A.4
+A.4 EdDSA: ok alg=EdDSA kid= payload=26 bytes
+A.4 payload: Example of Ed25519 signing
+A.4 signed again gives the RFC's token: true
+A.4 one payload character changed: bad signature
+-- tokens signed by openssl
+RS256: ok alg=RS256 sub=alice
+RS384: ok alg=RS384 sub=alice
+RS512: ok alg=RS512 sub=alice
+PS256: ok alg=PS256 sub=alice
+PS384: ok alg=PS384 sub=alice
+PS512: ok alg=PS512 sub=alice
+ES256: ok alg=ES256 sub=alice
+ES384: ok alg=ES384 sub=alice
+EdDSA: ok alg=EdDSA sub=alice
+PS256 with a 20-byte salt: bad signature
+RS256, only PS256 accepted: algorithm not in the accepted list
+RS256, expired: token expired
+RS256, audience other-api expected: wrong audience
+RS256, issuer with a trailing slash expected: wrong issuer
+a 1024-bit RSA JWK: error: an RSA JWK is not a usable key (2048 to 8192 bits, an odd exponent)
+-- signing round trips
+{"iss":"https://issuer.example","sub":"bob","aud":["api","other"],"exp":1800000060,"admin":false}
+HS256 available=true: ok alg=HS256 sub=bob
+HS384 available=true: ok alg=HS384 sub=bob
+HS512 available=true: ok alg=HS512 sub=bob
+RS256 available=true: ok alg=RS256 sub=bob
+RS384 available=true: ok alg=RS384 sub=bob
+RS512 available=true: ok alg=RS512 sub=bob
+PS256 available=true: ok alg=PS256 sub=bob
+PS384 available=true: ok alg=PS384 sub=bob
+PS512 available=true: ok alg=PS512 sub=bob
+ES256 available=true: ok alg=ES256 sub=bob
+ES384 available=true: ok alg=ES384 sub=bob
+EdDSA available=true: ok alg=EdDSA sub=bob
+key and algorithm pairs refused by sign: 96 of 144
+a header: {"alg":"HS256","typ":"JWT","kid":"k\"1"}
+sign with a repeated claim: the claims are not valid JSON or repeat a name
+sign an array: the claims are not a JSON object
+sign with a 19-byte HMAC key: the key does not fit the algorithm (or is too short for it)
+sign_jws with another alg in the header: the header's alg is not the signing algorithm
+-- alg none
+alg "none", empty signature: unsupported algorithm
+alg "none", HS256 MAC: unsupported algorithm
+alg "None", empty signature: unsupported algorithm
+alg "None", HS256 MAC: unsupported algorithm
+alg "NONE", empty signature: unsupported algorithm
+alg "NONE", HS256 MAC: unsupported algorithm
+alg "nOnE", empty signature: unsupported algorithm
+alg "nOnE", HS256 MAC: unsupported algorithm
+alg "", empty signature: unsupported algorithm
+alg "", HS256 MAC: unsupported algorithm
+alg "HS256 ", empty signature: unsupported algorithm
+alg "HS256 ", HS256 MAC: unsupported algorithm
+alg "hs256", empty signature: unsupported algorithm
+alg "hs256", HS256 MAC: unsupported algorithm
+alg "HS256\u0000", empty signature: unsupported algorithm
+alg "HS256\u0000", HS256 MAC: unsupported algorithm
+alg as a number: malformed token: alg is not a string
+no alg: malformed token: the header has no alg
+no accepted algorithms: the validation accepts no algorithm
+-- algorithm confusion
+HS256 under the RSA key's kid, RS256 accepted: algorithm not in the accepted list
+HS256 under the RSA key's kid, RS256 and HS256 accepted: the algorithm does not fit the key
+HS256 keyed with the modulus: the algorithm does not fit the key
+ES256 under the P-384 key's kid: the algorithm does not fit the key
+ES384 under the P-256 key's kid: the algorithm does not fit the key
+EdDSA under the RSA key's kid: the algorithm does not fit the key
+an RS256 signature under alg PS256: bad signature
+a key in the header's jwk: bad signature
+a key in the header's jwk, one trusted key without kid: bad signature
+a 16-byte HMAC key: the algorithm does not fit the key
+a 32-byte HMAC key with HS512: the algorithm does not fit the key
+-- tampering and signature forms
+untouched: ok alg=HS256 sub=alice
+a payload character changed: bad signature
+a signature character changed: bad signature
+a header character changed: malformed token: the header has no alg
+another key: bad signature
+signature cut by 1 character: bad signature
+signature cut by 2 characters: malformed token: the signature is not base64url
+signature cut by 4 characters: malformed token: the signature is not base64url
+signature cut to 4 characters: bad signature
+no signature: malformed token: an empty signature
+two parts: malformed token: not three parts separated by dots
+five parts (a JWE): malformed token: not three parts separated by dots
+signature with = padding: malformed token: the signature is not base64url
+signature with non-zero unused bits: malformed token: the signature is not base64url
+a trailing newline: malformed token: the signature is not base64url
+a leading space: malformed token: the header is not base64url
+signature in the standard base64 alphabet: malformed token: the signature is not base64url
+ES256 untouched: ok alg=ES256 sub=alice
+ES256 with a DER signature: bad signature
+ES256 with r = s = 0: bad signature
+ES256 with a 63-byte signature: bad signature
+ES256 with a 65-byte signature: bad signature
+EdDSA with a 63-byte signature: bad signature
+RS256 with a 255-byte signature: bad signature
+ES256 under a key that is not on the curve: bad signature
+-- claims
+exp in 600 s: ok alg=HS256 sub=alice
+at exp: token expired
+after exp: token expired
+exp + 29, leeway 30: ok alg=HS256 sub=alice
+exp + 30, leeway 30: token expired
+exp + 300, leeway asked 1000000 (300 used): token expired
+exp - 1, leeway asked -50 (0 used): ok alg=HS256 sub=alice
+no exp: missing claim exp
+no exp, not required: ok alg=HS256 sub=alice
+exp as a string: malformed token: exp is not a NumericDate
+exp with a fraction: ok alg=HS256 sub=alice
+exp negative: malformed token: exp is not a NumericDate
+exp with an exponent: malformed token: exp is not a NumericDate
+exp of 30 digits: malformed token: exp is not a NumericDate
+exp null: malformed token: exp is not a NumericDate
+nbf in 10 s: token not yet valid
+nbf now: ok alg=HS256 sub=alice
+nbf in 10 s, leeway 30: ok alg=HS256 sub=alice
+iat in 10 s: token issued in the future
+iat 300 s ago, max_age 300: ok alg=HS256 sub=alice
+iat 301 s ago, max_age 300: token issued too long ago
+no iat, max_age 300: missing claim iat
+issuer expected and given: ok alg=HS256 sub=alice
+another issuer: wrong issuer
+issuer in other case: wrong issuer
+no issuer: missing claim iss
+issuer as an array: malformed token: iss is not a string
+aud a string, expected: ok alg=HS256 sub=alice
+aud an array containing it: ok alg=HS256 sub=alice
+aud another string: wrong audience
+aud an array without it: wrong audience
+aud an empty array: wrong audience
+aud an array with a number: malformed token: aud is not a string or an array of strings
+aud an object: malformed token: aud is not a string or an array of strings
+no aud, one expected: missing claim aud
+aud given, none expected: wrong audience
+aud given, ignore_audience: ok alg=HS256 sub=alice
+audiences=2 n=7 ok=true has(exp)=true has(nbf)=false kid=hs1
+typ JWT, at+jwt expected: wrong token type
+typ application/AT+JWT, at+jwt expected: ok alg=HS256 sub=alice
+no typ, at+jwt expected: wrong token type
+-- shape, size and names
+payload with a repeated name: malformed token: the payload is not valid JSON or repeats a member name
+header with a repeated alg: malformed token: the header is not valid JSON or repeats a member name
+header with a repeated kid: malformed token: the header is not valid JSON or repeats a member name
+crit: malformed token: crit is not supported
+b64 false: malformed token: b64 is not supported
+header an array: malformed token: the header is not an object
+header not JSON: malformed token: the header is not valid JSON or repeats a member name
+kid a number: malformed token: kid is not a string
+payload an array: malformed token: the payload is not an object
+payload not JSON: malformed token: the payload is not valid JSON or repeats a member name
+payload with a trailing comma: malformed token: the payload is not valid JSON or repeats a member name
+unknown kid: no key for the token
+no kid, one key: ok alg=HS256 sub=alice
+no kid, two keys: no key for the token
+kid hs1, two keys: ok alg=HS256 sub=alice
+two keys with the same kid: ok alg=HS256 sub=alice
+key pinned to HS512, token HS256: the algorithm does not fit the key
+no keys: no key for the token
+a token of 11067 bytes: token too large
+the same with max_size 16384: ok alg=HS256
+max_size 20: token too large
+payload nested 40 deep: malformed token: the payload is not valid JSON or repeats a member name
+empty token: malformed token: not three parts separated by dots
+only dots: malformed token: an empty header or payload
+-- JWK sets
+a set of 12 keys, 4 usable: 4 keys
+the same with allow_oct: 5 keys
+max_keys 3: error: the JWK Set has too many keys
+EdDSA through the set: ok alg=EdDSA sub=alice
+not JSON: error: the JWK Set is not valid JSON (or repeats a member name)
+an array: error: the JWK Set is not an object
+no keys member: error: the JWK Set lacks the member keys
+keys an object: error: the keys of the JWK Set are not an array
+empty keys: 0 keys
+a key that is a string: error: a JWK is not an object
+no kty: error: a JWK lacks the member kty
+RSA without e: error: a JWK lacks the member e
+RSA n with padding: error: the member n of a JWK is not base64url
+RSA with d: error: an RSA JWK carries private key parameters
+EC x of 31 bytes: error: a coordinate of an EC JWK has the wrong length
+EC with d: error: an EC JWK carries a private key
+Ed25519 x of 31 bytes: error: an Ed25519 JWK is not 32 bytes
+a repeated member name: error: the JWK Set is not valid JSON (or repeats a member name)
+an RSA key with alg ES256: error: the alg of a JWK does not fit its key
+kid a number: error: the kid of a JWK is not a string
+published 4 of 5 keys; mentions the HMAC key: false
+RS256 through the published set: ok alg=RS256 sub=alice
+ES256 through the published set: ok alg=ES256 sub=alice
+ES384 through the published set: ok alg=ES384 sub=alice
+EdDSA through the published set: ok alg=EdDSA sub=alice
+PS256 with the key published for RS256: the algorithm does not fit the key
+-- what printing a key shows
+Hmac(<secret>)
+SignHmac(<secret>)
+SignRsa(<secret>)
+SignEc(<secret>)
+SignEd25519(<secret>)
+KeySet { keys: [KeyEntry { kid: [104, 115, 49], alg: None, key: Hmac(<secret>) }] }
+alg_of(5 bytes): Some(HS256)
+alg_of(5 bytes): Some(RS256)
+alg_of(5 bytes): Some(ES256)
+alg_of(5 bytes): Some(EdDSA)
+alg_of(5 bytes): None
+alg_of(6 bytes): None
+alg_of(4 bytes): None
+alg_of(3 bytes): None
+alg_of(6 bytes): None

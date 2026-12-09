@@ -1,0 +1,615 @@
+// auth/jwt: the examples of RFC 7515 Appendix A (which RFC 7519 section 3.1 and 6.1 reuse),
+// RFC 7520 section 4 and RFC 8037 Appendix A.4; tokens signed by the openssl command with
+// every algorithm; signing round trips; JWK sets; and the attacks: `none`, algorithm
+// confusion, tampering, truncated and re-encoded signatures, expiry and the other claims,
+// size, padding, repeated names, `crit`, keys named by the token.
+
+import std.bytes
+import std.strings
+import crypto
+import json
+import auth
+import auth.jwt
+import auth.tests.vectors
+
+fn lit(s: str) -> List[u8] { s.bytes() }
+
+fn txt(b: List[u8]) -> String {
+    match String.from_bytes(b) {
+        Ok(s) => s
+        Err(_) => String.from("<not text>")
+    }
+}
+
+fn unb64(s: str) -> List[u8] { auth.b64url_decode(lit(s)).unwrap() }
+
+fn show(label: str, r: Result[jwt.Claims, jwt.Error]) uses io { show_s(String.from(label), r) }
+
+fn show_s(label: String, r: Result[jwt.Claims, jwt.Error]) uses io {
+    match r {
+        Ok(c) => {
+            let sub = match c.subject() {
+                Some(s) => " sub={txt(s)}"
+                None => String.from("")
+            }
+            print("{label}: ok alg={jwt.alg_name(c.alg)}{sub}")
+        }
+        Err(e) => print("{label}: {jwt.error_text(e)}")
+    }
+}
+
+fn show_jws(label: str, r: Result[jwt.Jws, jwt.Error]) uses io {
+    match r {
+        Ok(j) => print("{label}: ok alg={jwt.alg_name(j.alg)} kid={txt(j.kid)} payload={j.payload.len()} bytes")
+        Err(e) => print("{label}: {jwt.error_text(e)}")
+    }
+}
+
+fn show_set(label: str, r: Result[jwt.KeySet, String]) uses io {
+    match r {
+        Ok(k) => print("{label}: {k.len()} keys")
+        Err(e) => print("{label}: error: {e}")
+    }
+}
+
+fn set_of(jwk: str) -> jwt.KeySet {
+    let e = jwt.parse_jwk(lit(jwk), jwt.JwkOptions(true, 64)).unwrap().unwrap()
+    jwt.KeySet(List[e])
+}
+
+// a key set holding one key under no id: the RFC 7515 examples carry no kid
+fn anon(jwk: str) -> jwt.KeySet {
+    let e = jwt.parse_jwk(lit(jwk), jwt.JwkOptions(true, 64)).unwrap().unwrap()
+    jwt.single(e.key)
+}
+
+fn in_set(jwk: str) -> List[u8] { in_set_s(String.from(jwk)) }
+
+fn in_set_s(jwk: String) -> List[u8] {
+    let mut out = lit(r#"{"keys":["#)
+    bytes.append(inout out, jwk.bytes())
+    bytes.append(inout out, lit("]}}"))
+    out
+}
+
+fn hs_secret() -> auth.Secret { auth.secret_str("0123456789abcdef0123456789abcdef") }
+
+fn hs_keys() -> jwt.KeySet { jwt.keyset().add("hs1", jwt.Hmac(hs_secret())) }
+
+fn hs_only() -> jwt.Validation { jwt.validation(List[jwt.HS256]) }
+
+const NOW: i64 = 1800000000
+
+fn mk(payload: str) -> List[u8] uses io {
+    jwt.sign(jwt.HS256, jwt.SignHmac(hs_secret()), lit("hs1"), lit(payload)).unwrap()
+}
+
+// A token with any header and payload bytes, with a correct HS256 MAC under `key`: what an
+// attacker who knows the key (or a careless issuer) can produce, bypassing `sign`'s checks.
+fn forge(header: str, payload: str, key: List[u8]) -> List[u8] { forge_b(lit(header), lit(payload), key) }
+
+fn forge_b(header: List[u8], payload: List[u8], key: List[u8]) -> List[u8] {
+    let mut input = auth.b64url(header)
+    input.push(46)
+    bytes.append(inout input, auth.b64url(payload))
+    let tag = crypto.hmac(crypto.hmac_key(crypto.Sha256, key), input).unwrap().bytes
+    input.push(46)
+    bytes.append(inout input, auth.b64url(tag))
+    input
+}
+
+fn forged_s(header: String, payload: String) -> List[u8] { forge_b(header.bytes(), payload.bytes(), hs_secret().expose()) }
+
+fn forged(header: str, payload: str) -> List[u8] { forge(header, payload, hs_secret().expose()) }
+
+fn parts(t: List[u8]) -> List[List[u8]] { bytes.split(t, 46) }
+
+fn join3(a: List[u8], b: List[u8], c: List[u8]) -> List[u8] {
+    let mut out = a.copy()
+    out.push(46)
+    bytes.append(inout out, b)
+    out.push(46)
+    bytes.append(inout out, c)
+    out
+}
+
+fn flip(t: List[u8], at: usize) -> List[u8] {
+    let mut b = t.copy()
+    b[at] = if b[at] == 65 { 66 } else { 65 }
+    b
+}
+
+fn drop_last(t: List[u8], n: usize) -> List[u8] { bytes.slice(t, 0, t.len() - n) }
+
+const GOOD: str = r#"{"iss":"https://issuer.example","sub":"alice","exp":1800000600}"#
+
+fn rfc7515() uses io {
+    print("-- RFC 7515 Appendix A")
+    let key = jwt.single(jwt.Hmac(auth.secret(unb64(vectors.RFC7515_A1_KEY))))
+    let a1 = lit(vectors.RFC7515_A1_TOKEN)
+    let mut v = hs_only()
+    show("A.1 HS256 before exp", jwt.verify_at(a1, key, v, 1300819379))
+    show("A.1 HS256 at exp", jwt.verify_at(a1, key, v, 1300819380))
+    v.leeway = 5
+    show("A.1 HS256 at exp + 4, leeway 5", jwt.verify_at(a1, key, v, 1300819384))
+    show("A.1 HS256 at exp + 5, leeway 5", jwt.verify_at(a1, key, v, 1300819385))
+    v.issuer = Some(lit("joe"))
+    show("A.1 issuer joe", jwt.verify_at(a1, key, v, 1300819379))
+    v.issuer = Some(lit("Joe"))
+    show("A.1 issuer Joe", jwt.verify_at(a1, key, v, 1300819379))
+    let c = jwt.verify_at(a1, key, hs_only(), 1300819379).unwrap()
+    let exp = c.time("exp").unwrap()
+    let root = c.bool("http://example.com/is_root").unwrap()
+    print("A.1 claims: iss={txt(c.issuer().unwrap())} exp={exp} is_root={root}")
+    // the same token again from the header and payload bytes of the RFC
+    let p = parts(a1)
+    let again = jwt.sign_jws(jwt.HS256, jwt.SignHmac(auth.secret(unb64(vectors.RFC7515_A1_KEY))), auth.b64url_decode(p[0]).unwrap(), auth.b64url_decode(p[1]).unwrap()).unwrap()
+    print("A.1 signed again gives the RFC's token: {bytes.eq(again, a1)}")
+
+    let rs = jwt.validation(List[jwt.RS256])
+    show("A.2 RS256", jwt.verify_at(lit(vectors.RFC7515_A2_TOKEN), anon(vectors.RFC7515_A2_JWK), rs, 1300819379))
+    show("A.2 RS256 after exp", jwt.verify_at(lit(vectors.RFC7515_A2_TOKEN), anon(vectors.RFC7515_A2_JWK), rs, 1300819381))
+    let es = jwt.validation(List[jwt.ES256])
+    show("A.3 ES256", jwt.verify_at(lit(vectors.RFC7515_A3_TOKEN), anon(vectors.RFC7515_A3_JWK), es, 1300819379))
+    show("A.3 ES256 with the A.2 key", jwt.verify_at(lit(vectors.RFC7515_A3_TOKEN), anon(vectors.RFC7515_A2_JWK), es, 1300819379))
+    let all = List[jwt.HS256, jwt.HS384, jwt.HS512, jwt.RS256, jwt.RS384, jwt.RS512, jwt.PS256, jwt.PS384, jwt.PS512, jwt.ES256, jwt.ES384, jwt.EdDSA]
+    show_jws("A.4 ES512 (no P-521 in the crypto package)", jwt.verify_jws(lit(vectors.RFC7515_A4_TOKEN), anon(vectors.RFC7515_A3_JWK), all, 8192))
+    print("A.4 the P-521 JWK is skipped: {jwt.parse_jwk(lit(vectors.RFC7515_A4_JWK), jwt.jwk_options()).unwrap().is_none()}")
+    show("A.5 unsecured JWS, every algorithm accepted", jwt.verify_at(lit(vectors.RFC7515_A5_TOKEN), key, jwt.validation(all), 1300819379))
+    show_jws("Appendix E (crit, alg none)", jwt.verify_jws(lit(vectors.RFC7515_E_TOKEN), key, all, 8192))
+    match jwt.parse_jwk(lit(vectors.RFC7515_A2_PRIVATE_JWK), jwt.jwk_options()) {
+        Ok(_) => print("A.2 private JWK as a verification key: accepted")
+        Err(e) => print("A.2 private JWK as a verification key: error: {e}")
+    }
+}
+
+fn rfc7520() uses io {
+    print("-- RFC 7520 section 4")
+    let rsa = set_of(vectors.RFC7520_RSA_JWK)
+    show_jws("4.1 RS256", jwt.verify_jws(lit(vectors.RFC7520_4_1_TOKEN), rsa, List[jwt.RS256], 8192))
+    show_jws("4.2 PS384", jwt.verify_jws(lit(vectors.RFC7520_4_2_TOKEN), rsa, List[jwt.PS384], 8192))
+    show_jws("4.2 PS384, only RS256 accepted", jwt.verify_jws(lit(vectors.RFC7520_4_2_TOKEN), rsa, List[jwt.RS256], 8192))
+    show_jws("4.3 ES512", jwt.verify_jws(lit(vectors.RFC7520_4_3_TOKEN), rsa, List[jwt.ES256, jwt.ES384], 8192))
+    print("4.3 the P-521 JWK is skipped: {jwt.parse_jwk(lit(vectors.RFC7520_EC_JWK), jwt.jwk_options()).unwrap().is_none()}")
+    let oct = set_of(vectors.RFC7520_OCT_JWK)
+    let t44 = lit(vectors.RFC7520_4_4_TOKEN)
+    show_jws("4.4 HS256", jwt.verify_jws(t44, oct, List[jwt.HS256], 8192))
+    let j = jwt.verify_jws(t44, oct, List[jwt.HS256], 8192).unwrap()
+    print("4.4 payload starts: {txt(bytes.slice(j.payload, 0, 23))}")
+    print("4.4 the oct JWK without allow_oct is skipped: {jwt.parse_jwk(lit(vectors.RFC7520_OCT_JWK), jwt.jwk_options()).unwrap().is_none()}")
+    // the JWK names alg HS256: the entry refuses HS384 and HS512
+    show_jws("4.4 key pinned to HS256, token says HS512", jwt.verify_jws(forge(r#"{"alg":"HS512","kid":"018c0ae5-4d9b-471b-bfd6-eef314bc7037"}"#, "x", lit("k")), oct, List[jwt.HS256, jwt.HS512], 8192))
+    let p = parts(t44)
+    let key = match oct.keys[0].key {
+        jwt.Hmac(s) => s
+        _ => auth.secret_str("")
+    }
+    let again = jwt.sign_jws(jwt.HS256, jwt.SignHmac(key), auth.b64url_decode(p[0]).unwrap(), auth.b64url_decode(p[1]).unwrap()).unwrap()
+    print("4.4 signed again gives the RFC's token: {bytes.eq(again, t44)}")
+    show_jws("4.5 detached payload", jwt.verify_jws(lit(vectors.RFC7520_4_5_DETACHED), oct, List[jwt.HS256], 8192))
+}
+
+fn rfc8037() uses io {
+    print("-- RFC 8037 Appendix A.4")
+    let keys = anon(vectors.RFC8037_A_JWK)
+    let t = lit(vectors.RFC8037_A4_TOKEN)
+    show_jws("A.4 EdDSA", jwt.verify_jws(t, keys, List[jwt.EdDSA], 8192))
+    let j = jwt.verify_jws(t, keys, List[jwt.EdDSA], 8192).unwrap()
+    print("A.4 payload: {txt(j.payload)}")
+    let seed = crypto.ed25519_seed(unb64(vectors.RFC8037_A_SEED)).unwrap()
+    let again = jwt.sign_jws(jwt.EdDSA, jwt.SignEd25519(seed), lit(r#"{"alg":"EdDSA"}"#), lit("Example of Ed25519 signing")).unwrap()
+    print("A.4 signed again gives the RFC's token: {bytes.eq(again, t)}")
+    show_jws("A.4 one payload character changed", jwt.verify_jws(flip(t, 30), keys, List[jwt.EdDSA], 8192))
+}
+
+fn ossl_keys() -> jwt.KeySet {
+    let mut ks: List[jwt.KeyEntry] = List.new()
+    for j in [vectors.OSSL_RSA_JWK, vectors.OSSL_P256_JWK, vectors.OSSL_P384_JWK, vectors.OSSL_ED25519_JWK] {
+        ks.push(jwt.parse_jwk(lit(j), jwt.jwk_options()).unwrap().unwrap())
+    }
+    jwt.KeySet(ks)
+}
+
+fn expect(algs: List[jwt.Alg]) -> jwt.Validation {
+    let mut v = jwt.validation(algs)
+    v.issuer = Some(lit("https://issuer.example"))
+    v.audience = Some(lit("api"))
+    v
+}
+
+fn openssl_tokens() uses io {
+    print("-- tokens signed by openssl")
+    let keys = ossl_keys()
+    show("RS256", jwt.verify_at(lit(vectors.OSSL_RS256), keys, expect(List[jwt.RS256]), NOW))
+    show("RS384", jwt.verify_at(lit(vectors.OSSL_RS384), keys, expect(List[jwt.RS384]), NOW))
+    show("RS512", jwt.verify_at(lit(vectors.OSSL_RS512), keys, expect(List[jwt.RS512]), NOW))
+    show("PS256", jwt.verify_at(lit(vectors.OSSL_PS256), keys, expect(List[jwt.PS256]), NOW))
+    show("PS384", jwt.verify_at(lit(vectors.OSSL_PS384), keys, expect(List[jwt.PS384]), NOW))
+    show("PS512", jwt.verify_at(lit(vectors.OSSL_PS512), keys, expect(List[jwt.PS512]), NOW))
+    show("ES256", jwt.verify_at(lit(vectors.OSSL_ES256), keys, expect(List[jwt.ES256]), NOW))
+    show("ES384", jwt.verify_at(lit(vectors.OSSL_ES384), keys, expect(List[jwt.ES384]), NOW))
+    show("EdDSA", jwt.verify_at(lit(vectors.OSSL_EDDSA), keys, expect(List[jwt.EdDSA]), NOW))
+    show("PS256 with a 20-byte salt", jwt.verify_at(lit(vectors.OSSL_PS256_SALT20), keys, expect(List[jwt.PS256]), NOW))
+    show("RS256, only PS256 accepted", jwt.verify_at(lit(vectors.OSSL_RS256), keys, expect(List[jwt.PS256]), NOW))
+    show("RS256, expired", jwt.verify_at(lit(vectors.OSSL_RS256), keys, expect(List[jwt.RS256]), NOW + 600))
+    let mut v = expect(List[jwt.RS256])
+    v.audience = Some(lit("other-api"))
+    show("RS256, audience other-api expected", jwt.verify_at(lit(vectors.OSSL_RS256), keys, v, NOW))
+    v = expect(List[jwt.RS256])
+    v.issuer = Some(lit("https://issuer.example/"))
+    show("RS256, issuer with a trailing slash expected", jwt.verify_at(lit(vectors.OSSL_RS256), keys, v, NOW))
+    show_set("a 1024-bit RSA JWK", jwt.parse_jwks(in_set(vectors.OSSL_RSA1024_JWK), jwt.jwk_options()))
+}
+
+fn signers() -> List[(jwt.Alg, jwt.SigningKey)] {
+    let rsa = jwt.SignRsa(crypto.rsa_private_from_der(unb64(vectors.OSSL_RSA_PKCS8)).unwrap())
+    let p256 = jwt.SignEc(crypto.ec_secret(crypto.P256, unb64(vectors.OSSL_P256_D)).unwrap())
+    let p384 = jwt.SignEc(crypto.ec_secret(crypto.P384, unb64(vectors.OSSL_P384_D)).unwrap())
+    let ed = jwt.SignEd25519(crypto.ed25519_seed(unb64(vectors.OSSL_ED25519_SEED)).unwrap())
+    let hs = jwt.SignHmac(auth.secret(lit("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+    List[(jwt.HS256, hs), (jwt.HS384, hs), (jwt.HS512, hs), (jwt.RS256, rsa), (jwt.RS384, rsa), (jwt.RS512, rsa), (jwt.PS256, rsa), (jwt.PS384, rsa), (jwt.PS512, rsa), (jwt.ES256, p256), (jwt.ES384, p384), (jwt.EdDSA, ed)]
+}
+
+fn round_trips() uses io {
+    print("-- signing round trips")
+    let payload = jwt.claims().str("iss", lit("https://issuer.example")).str("sub", lit("bob")).strs("aud", List[lit("api"), lit("other")]).int("exp", NOW + 60).bool("admin", false).json()
+    print(txt(payload))
+    for (a, k) in signers() {
+        let t = jwt.sign(a, k, lit("k1"), payload).unwrap()
+        let keys = jwt.keyset().add("k1", jwt.verifying_key(k).unwrap())
+        show_s("{jwt.alg_name(a)} available={jwt.available(a)}", jwt.verify_at(t, keys, expect(List[a]), NOW))
+        // the same token under another algorithm's name must not verify with this key
+        for (b, _) in signers() {
+            if a != b {
+                match jwt.verify_at(t, keys, expect(List[b]), NOW) {
+                    Ok(_) => print("  accepted as {jwt.alg_name(b)}: WRONG")
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    // each signing key refuses the algorithms of the other key types
+    let mut refused = 0
+    let mut total = 0
+    for (a, k) in signers() {
+        for (b, _) in signers() {
+            let fits = jwt.key_allows(jwt.verifying_key(k).unwrap(), b)
+            total += 1
+            match jwt.sign(b, k, List.new(), payload) {
+                Ok(_) => { if !fits { print("  {jwt.alg_name(a)} key signed {jwt.alg_name(b)}: WRONG") } }
+                Err(_) => {
+                    refused += 1
+                    if fits { print("  {jwt.alg_name(a)} key refused {jwt.alg_name(b)}: WRONG") }
+                }
+            }
+        }
+    }
+    print("key and algorithm pairs refused by sign: {refused} of {total}")
+    let quoted = jwt.sign(jwt.HS256, jwt.SignHmac(hs_secret()), lit(r#"k"1"#), payload).unwrap()
+    print("a header: {txt(auth.b64url_decode(parts(quoted)[0]).unwrap())}")
+    match jwt.sign(jwt.HS256, jwt.SignHmac(hs_secret()), List.new(), lit(r#"{"sub":"a","sub":"b"}"#)) {
+        Ok(_) => print("sign with a repeated claim: signed")
+        Err(e) => print("sign with a repeated claim: {e}")
+    }
+    match jwt.sign(jwt.HS256, jwt.SignHmac(hs_secret()), List.new(), lit("[1,2]")) {
+        Ok(_) => print("sign an array: signed")
+        Err(e) => print("sign an array: {e}")
+    }
+    match jwt.sign(jwt.HS256, jwt.SignHmac(auth.secret_str("too-short-for-hs256")), List.new(), lit(GOOD)) {
+        Ok(_) => print("sign with a 19-byte HMAC key: signed")
+        Err(e) => print("sign with a 19-byte HMAC key: {e}")
+    }
+    match jwt.sign_jws(jwt.HS256, jwt.SignHmac(hs_secret()), lit(r#"{"alg":"HS512"}"#), lit("x")) {
+        Ok(_) => print("sign_jws with another alg in the header: signed")
+        Err(e) => print("sign_jws with another alg in the header: {e}")
+    }
+}
+
+fn alg_none() uses io {
+    print("-- alg none")
+    let all = List[jwt.HS256, jwt.HS384, jwt.HS512, jwt.RS256, jwt.RS384, jwt.RS512, jwt.PS256, jwt.PS384, jwt.PS512, jwt.ES256, jwt.ES384, jwt.EdDSA]
+    let payload = auth.b64url(lit(GOOD))
+    for name in ["none", "None", "NONE", "nOnE", "", "HS256 ", "hs256", "HS256\\u0000"] {
+        let htext = "{{\"alg\":\"{name}\",\"kid\":\"hs1\"}}"
+        let header = auth.b64url(htext.bytes())
+        // no signature at all is not a compact JWS; then with a signature made for HS256
+        let good_sig = parts(forged_s(htext, String.from(GOOD)))[2]
+        show_s("alg \"{name}\", empty signature", jwt.verify_at(join3(header, payload, List.new()), hs_keys(), jwt.validation(all), NOW))
+        show_s("alg \"{name}\", HS256 MAC", jwt.verify_at(join3(header, payload, good_sig), hs_keys(), jwt.validation(all), NOW))
+    }
+    show("alg as a number", jwt.verify_at(forged(r#"{"alg":256}"#, GOOD), hs_keys(), jwt.validation(all), NOW))
+    show("no alg", jwt.verify_at(forged(r#"{"typ":"JWT"}"#, GOOD), hs_keys(), jwt.validation(all), NOW))
+    show("no accepted algorithms", jwt.verify_at(mk(GOOD), hs_keys(), jwt.validation(List.new()), NOW))
+}
+
+fn confusion() uses io {
+    print("-- algorithm confusion")
+    let keys = ossl_keys()
+    // the attacker signs with HMAC, using the published RSA key's bytes as the secret
+    let rsa_public = lit(vectors.OSSL_RSA_JWK)
+    let t = forge(r#"{"alg":"HS256","typ":"JWT","kid":"rsa-1"}"#, GOOD, rsa_public)
+    show("HS256 under the RSA key's kid, RS256 accepted", jwt.verify_at(t, keys, jwt.validation(List[jwt.RS256]), NOW))
+    show("HS256 under the RSA key's kid, RS256 and HS256 accepted", jwt.verify_at(t, keys, jwt.validation(List[jwt.RS256, jwt.HS256]), NOW))
+    let n = match keys.keys[0].key {
+        jwt.Rsa(pk) => crypto.rsa_modulus(pk)
+        _ => List.new()
+    }
+    let t2 = forge(r#"{"alg":"HS256","kid":"rsa-1"}"#, GOOD, n)
+    show("HS256 keyed with the modulus", jwt.verify_at(t2, keys, jwt.validation(List[jwt.RS256, jwt.HS256]), NOW))
+    // an ES256 token offered to the P-384 key, and the reverse
+    let p = parts(lit(vectors.OSSL_ES256))
+    let es256_as_p384 = join3(auth.b64url(lit(r#"{"alg":"ES256","kid":"p384"}"#)), p[1], p[2])
+    show("ES256 under the P-384 key's kid", jwt.verify_at(es256_as_p384, keys, jwt.validation(List[jwt.ES256, jwt.ES384]), NOW))
+    let es384_as_p256 = join3(auth.b64url(lit(r#"{"alg":"ES384","kid":"p256"}"#)), p[1], p[2])
+    show("ES384 under the P-256 key's kid", jwt.verify_at(es384_as_p256, keys, jwt.validation(List[jwt.ES256, jwt.ES384]), NOW))
+    let eddsa_as_rsa = join3(auth.b64url(lit(r#"{"alg":"EdDSA","kid":"rsa-1"}"#)), p[1], p[2])
+    show("EdDSA under the RSA key's kid", jwt.verify_at(eddsa_as_rsa, keys, jwt.validation(List[jwt.EdDSA, jwt.RS256]), NOW))
+    // an RS256 signature relabelled PS256
+    let r = parts(lit(vectors.OSSL_RS256))
+    show("an RS256 signature under alg PS256", jwt.verify_at(join3(auth.b64url(lit(r#"{"alg":"PS256","typ":"JWT","kid":"rsa-1"}"#)), r[1], r[2]), keys, jwt.validation(List[jwt.RS256, jwt.PS256]), NOW))
+    // the token brings its own key (RFC 7515 sections 4.1.2 and 4.1.3): it is not read
+    let own = forge(r#"{"alg":"HS256","jwk":{"kty":"oct","k":"YXR0YWNrZXJzLW93bi1rZXktYXR0YWNrZXJzLW93bi1rZXk"},"jku":"https://attacker.example/keys"}"#, GOOD, lit("attackers-own-key-attackers-own-key"))
+    show("a key in the header's jwk", jwt.verify_at(own, hs_keys(), hs_only(), NOW))
+    show("a key in the header's jwk, one trusted key without kid", jwt.verify_at(own, jwt.single(jwt.Hmac(hs_secret())), hs_only(), NOW))
+    // a 16-byte HMAC key is refused whatever the token says (RFC 7518 section 3.2)
+    let short = lit("0123456789abcdef")
+    show("a 16-byte HMAC key", jwt.verify_at(forge(r#"{"alg":"HS256"}"#, GOOD, short), jwt.single(jwt.Hmac(auth.secret(short))), hs_only(), NOW))
+    let k32 = hs_secret().expose()
+    show("a 32-byte HMAC key with HS512", jwt.verify_at(forge(r#"{"alg":"HS512"}"#, GOOD, k32), jwt.single(jwt.Hmac(hs_secret())), jwt.validation(List[jwt.HS256, jwt.HS512]), NOW))
+}
+
+fn tampering() uses io {
+    print("-- tampering and signature forms")
+    let t = mk(GOOD)
+    let p = parts(t)
+    show("untouched", jwt.verify_at(t, hs_keys(), hs_only(), NOW))
+    show("a payload character changed", jwt.verify_at(flip(t, p[0].len() + 10), hs_keys(), hs_only(), NOW))
+    show("a signature character changed", jwt.verify_at(flip(t, t.len() - 5), hs_keys(), hs_only(), NOW))
+    show("a header character changed", jwt.verify_at(flip(t, 3), hs_keys(), hs_only(), NOW))
+    show("another key", jwt.verify_at(t, jwt.keyset().add("hs1", jwt.Hmac(auth.secret_str("another-key-another-key-another-key"))), hs_only(), NOW))
+    show("signature cut by 1 character", jwt.verify_at(drop_last(t, 1), hs_keys(), hs_only(), NOW))
+    show("signature cut by 2 characters", jwt.verify_at(drop_last(t, 2), hs_keys(), hs_only(), NOW))
+    show("signature cut by 4 characters", jwt.verify_at(drop_last(t, 4), hs_keys(), hs_only(), NOW))
+    show("signature cut to 4 characters", jwt.verify_at(join3(p[0], p[1], bytes.slice(p[2], 0, 4)), hs_keys(), hs_only(), NOW))
+    show("no signature", jwt.verify_at(join3(p[0], p[1], List.new()), hs_keys(), hs_only(), NOW))
+    show("two parts", jwt.verify_at(bytes.slice(t, 0, p[0].len() + 1 + p[1].len()), hs_keys(), hs_only(), NOW))
+    let mut five = t.copy()
+    bytes.append(inout five, lit(".AAAA.AAAA"))
+    show("five parts (a JWE)", jwt.verify_at(five, hs_keys(), hs_only(), NOW))
+    let mut padded = t.copy()
+    padded.push(61)
+    show("signature with = padding", jwt.verify_at(padded, hs_keys(), hs_only(), NOW))
+    // the last signature character carries 4 unused bits: setting one gives another spelling of the same bytes
+    let mut alt = t.copy()
+    let last = alt[alt.len() - 1]
+    let v = if last >= 65 && last <= 90 { last - 65 } else if last >= 97 && last <= 122 { last - 71 } else if last >= 48 && last <= 57 { last + 4 } else if last == 45 { 62 } else { 63 }
+    let other = (v & 60) | 1
+    alt[alt.len() - 1] = if other < 26 { 65 + other } else if other < 52 { 71 + other } else { other - 4 }
+    show("signature with non-zero unused bits", jwt.verify_at(alt, hs_keys(), hs_only(), NOW))
+    let mut nl = t.copy()
+    nl.push(10)
+    show("a trailing newline", jwt.verify_at(nl, hs_keys(), hs_only(), NOW))
+    let mut sp = lit(" ")
+    bytes.append(inout sp, t)
+    show("a leading space", jwt.verify_at(sp, hs_keys(), hs_only(), NOW))
+    let std_alphabet = join3(p[0], p[1], lit("ab+/ab+/ab+/ab+/ab+/ab+/ab+/ab+/ab+/ab+/abc"))
+    show("signature in the standard base64 alphabet", jwt.verify_at(std_alphabet, hs_keys(), hs_only(), NOW))
+
+    // ECDSA: the signature is R || S of fixed size (RFC 7518 section 3.4)
+    let keys = ossl_keys()
+    let e = parts(lit(vectors.OSSL_ES256))
+    let es = jwt.validation(List[jwt.ES256])
+    let mut vv = es.copy()
+    vv.audience = Some(lit("api"))
+    show("ES256 untouched", jwt.verify_at(lit(vectors.OSSL_ES256), keys, vv, NOW))
+    let raw = auth.b64url_decode(e[2]).unwrap()
+    let der = crypto.ec_signature_raw(crypto.P256, raw).unwrap().der
+    show("ES256 with a DER signature", jwt.verify_at(join3(e[0], e[1], auth.b64url(der)), keys, vv, NOW))
+    show("ES256 with r = s = 0", jwt.verify_at(join3(e[0], e[1], auth.b64url(List.filled(0, 64))), keys, vv, NOW))
+    show("ES256 with a 63-byte signature", jwt.verify_at(join3(e[0], e[1], auth.b64url(bytes.slice(raw, 0, 63))), keys, vv, NOW))
+    let mut long = raw.copy()
+    long.push(0)
+    show("ES256 with a 65-byte signature", jwt.verify_at(join3(e[0], e[1], auth.b64url(long)), keys, vv, NOW))
+    let ed = parts(lit(vectors.OSSL_EDDSA))
+    let mut ev = jwt.validation(List[jwt.EdDSA])
+    ev.audience = Some(lit("api"))
+    show("EdDSA with a 63-byte signature", jwt.verify_at(join3(ed[0], ed[1], auth.b64url(bytes.slice(auth.b64url_decode(ed[2]).unwrap(), 0, 63))), keys, ev, NOW))
+    let r = parts(lit(vectors.OSSL_RS256))
+    let mut rv = jwt.validation(List[jwt.RS256])
+    rv.audience = Some(lit("api"))
+    show("RS256 with a 255-byte signature", jwt.verify_at(join3(r[0], r[1], auth.b64url(bytes.slice(auth.b64url_decode(r[2]).unwrap(), 0, 255))), keys, rv, NOW))
+    // an EC JWK whose point is not on the curve: every signature under it fails
+    let off = jwt.parse_jwk(lit(r#"{"kty":"EC","crv":"P-256","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE","y":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE"}"#), jwt.jwk_options()).unwrap().unwrap()
+    show("ES256 under a key that is not on the curve", jwt.verify_at(lit(vectors.OSSL_ES256), jwt.single(off.key), vv, NOW))
+}
+
+fn claims() uses io {
+    print("-- claims")
+    let v = hs_only()
+    show("exp in 600 s", jwt.verify_at(mk(GOOD), hs_keys(), v, NOW))
+    show("at exp", jwt.verify_at(mk(GOOD), hs_keys(), v, NOW + 600))
+    show("after exp", jwt.verify_at(mk(GOOD), hs_keys(), v, NOW + 601))
+    let mut lee = hs_only()
+    lee.leeway = 30
+    show("exp + 29, leeway 30", jwt.verify_at(mk(GOOD), hs_keys(), lee, NOW + 629))
+    show("exp + 30, leeway 30", jwt.verify_at(mk(GOOD), hs_keys(), lee, NOW + 630))
+    lee.leeway = 1000000
+    show("exp + 300, leeway asked 1000000 (300 used)", jwt.verify_at(mk(GOOD), hs_keys(), lee, NOW + 900))
+    lee.leeway = -50
+    show("exp - 1, leeway asked -50 (0 used)", jwt.verify_at(mk(GOOD), hs_keys(), lee, NOW + 599))
+    show("no exp", jwt.verify_at(mk(r#"{"sub":"alice"}"#), hs_keys(), v, NOW))
+    let mut noexp = hs_only()
+    noexp.require_exp = false
+    show("no exp, not required", jwt.verify_at(mk(r#"{"sub":"alice"}"#), hs_keys(), noexp, NOW))
+    show("exp as a string", jwt.verify_at(mk(r#"{"exp":"1800000600"}"#), hs_keys(), v, NOW))
+    show("exp with a fraction", jwt.verify_at(mk(r#"{"sub":"alice","exp":1800000600.75}"#), hs_keys(), v, NOW))
+    show("exp negative", jwt.verify_at(mk(r#"{"exp":-1}"#), hs_keys(), v, NOW))
+    show("exp with an exponent", jwt.verify_at(mk(r#"{"exp":1.8e12}"#), hs_keys(), v, NOW))
+    show("exp of 30 digits", jwt.verify_at(mk(r#"{"exp":999999999999999999999999999999}"#), hs_keys(), v, NOW))
+    show("exp null", jwt.verify_at(mk(r#"{"exp":null}"#), hs_keys(), v, NOW))
+    show("nbf in 10 s", jwt.verify_at(mk(r#"{"exp":1800000600,"nbf":1800000010}"#), hs_keys(), v, NOW))
+    show("nbf now", jwt.verify_at(mk(r#"{"sub":"alice","exp":1800000600,"nbf":1800000000}"#), hs_keys(), v, NOW))
+    lee.leeway = 30
+    show("nbf in 10 s, leeway 30", jwt.verify_at(mk(r#"{"sub":"alice","exp":1800000600,"nbf":1800000010}"#), hs_keys(), lee, NOW))
+    show("iat in 10 s", jwt.verify_at(mk(r#"{"exp":1800000600,"iat":1800000010}"#), hs_keys(), v, NOW))
+    let mut aged = hs_only()
+    aged.max_age = 300
+    show("iat 300 s ago, max_age 300", jwt.verify_at(mk(r#"{"sub":"alice","exp":1800000600,"iat":1799999700}"#), hs_keys(), aged, NOW))
+    show("iat 301 s ago, max_age 300", jwt.verify_at(mk(r#"{"exp":1800000600,"iat":1799999699}"#), hs_keys(), aged, NOW))
+    show("no iat, max_age 300", jwt.verify_at(mk(GOOD), hs_keys(), aged, NOW))
+
+    let mut iss = hs_only()
+    iss.issuer = Some(lit("https://issuer.example"))
+    show("issuer expected and given", jwt.verify_at(mk(GOOD), hs_keys(), iss, NOW))
+    show("another issuer", jwt.verify_at(mk(r#"{"iss":"https://issuer.example.attacker.test","exp":1800000600}"#), hs_keys(), iss, NOW))
+    show("issuer in other case", jwt.verify_at(mk(r#"{"iss":"https://ISSUER.example","exp":1800000600}"#), hs_keys(), iss, NOW))
+    show("no issuer", jwt.verify_at(mk(r#"{"exp":1800000600}"#), hs_keys(), iss, NOW))
+    show("issuer as an array", jwt.verify_at(mk(r#"{"iss":["https://issuer.example"],"exp":1800000600}"#), hs_keys(), iss, NOW))
+
+    let mut aud = hs_only()
+    aud.audience = Some(lit("api"))
+    show("aud a string, expected", jwt.verify_at(mk(r#"{"sub":"alice","aud":"api","exp":1800000600}"#), hs_keys(), aud, NOW))
+    show("aud an array containing it", jwt.verify_at(mk(r#"{"sub":"alice","aud":["other","api"],"exp":1800000600}"#), hs_keys(), aud, NOW))
+    show("aud another string", jwt.verify_at(mk(r#"{"aud":"api2","exp":1800000600}"#), hs_keys(), aud, NOW))
+    show("aud an array without it", jwt.verify_at(mk(r#"{"aud":["a","b"],"exp":1800000600}"#), hs_keys(), aud, NOW))
+    show("aud an empty array", jwt.verify_at(mk(r#"{"aud":[],"exp":1800000600}"#), hs_keys(), aud, NOW))
+    show("aud an array with a number", jwt.verify_at(mk(r#"{"aud":["api",7],"exp":1800000600}"#), hs_keys(), aud, NOW))
+    show("aud an object", jwt.verify_at(mk(r#"{"aud":{"api":true},"exp":1800000600}"#), hs_keys(), aud, NOW))
+    show("no aud, one expected", jwt.verify_at(mk(GOOD), hs_keys(), aud, NOW))
+    show("aud given, none expected", jwt.verify_at(mk(r#"{"aud":"api","exp":1800000600}"#), hs_keys(), v, NOW))
+    let mut any = hs_only()
+    any.ignore_audience = true
+    show("aud given, ignore_audience", jwt.verify_at(mk(r#"{"sub":"alice","aud":"api","exp":1800000600}"#), hs_keys(), any, NOW))
+    let c = jwt.verify_at(mk(r#"{"aud":["other","api"],"exp":1800000600,"n":7,"ok":true}"#), hs_keys(), aud, NOW).unwrap()
+    let n = c.int("n").unwrap()
+    let ok = c.bool("ok").unwrap()
+    let has_exp = c.has("exp")
+    let has_nbf = c.has("nbf")
+    print("audiences={c.audiences().len()} n={n} ok={ok} has(exp)={has_exp} has(nbf)={has_nbf} kid={txt(c.kid)}")
+
+    let mut typed = hs_only()
+    typed.typ = Some(lit("at+jwt"))
+    show("typ JWT, at+jwt expected", jwt.verify_at(mk(GOOD), hs_keys(), typed, NOW))
+    let at = jwt.sign_typed(jwt.HS256, jwt.SignHmac(hs_secret()), lit("hs1"), lit("application/AT+JWT"), lit(GOOD)).unwrap()
+    show("typ application/AT+JWT, at+jwt expected", jwt.verify_at(at, hs_keys(), typed, NOW))
+    show("no typ, at+jwt expected", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"hs1"}"#, GOOD), hs_keys(), typed, NOW))
+}
+
+fn shape() uses io {
+    print("-- shape, size and names")
+    let v = hs_only()
+    show("payload with a repeated name", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"hs1"}"#, r#"{"sub":"alice","exp":1800000600,"sub":"admin"}"#), hs_keys(), v, NOW))
+    show("header with a repeated alg", jwt.verify_at(forged(r#"{"alg":"none","alg":"HS256","kid":"hs1"}"#, GOOD), hs_keys(), v, NOW))
+    show("header with a repeated kid", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"other","kid":"hs1"}"#, GOOD), hs_keys(), v, NOW))
+    show("crit", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"hs1","crit":["exp"],"exp":1}"#, GOOD), hs_keys(), v, NOW))
+    show("b64 false", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"hs1","b64":false}"#, GOOD), hs_keys(), v, NOW))
+    show("header an array", jwt.verify_at(forged(r#"["HS256"]"#, GOOD), hs_keys(), v, NOW))
+    show("header not JSON", jwt.verify_at(forged(r#"{"alg":"HS256""#, GOOD), hs_keys(), v, NOW))
+    show("kid a number", jwt.verify_at(forged(r#"{"alg":"HS256","kid":1}"#, GOOD), hs_keys(), v, NOW))
+    show("payload an array", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"hs1"}"#, "[1]"), hs_keys(), v, NOW))
+    show("payload not JSON", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"hs1"}"#, "hello"), hs_keys(), v, NOW))
+    show("payload with a trailing comma", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"hs1"}"#, r#"{"exp":1800000600,}"#), hs_keys(), v, NOW))
+    show("unknown kid", jwt.verify_at(forged(r#"{"alg":"HS256","kid":"hs2"}"#, GOOD), hs_keys(), v, NOW))
+    show("no kid, one key", jwt.verify_at(forged(r#"{"alg":"HS256"}"#, GOOD), hs_keys(), v, NOW))
+    let two = hs_keys().add("hs2", jwt.Hmac(auth.secret_str("another-key-another-key-another-key")))
+    show("no kid, two keys", jwt.verify_at(forged(r#"{"alg":"HS256"}"#, GOOD), two, v, NOW))
+    show("kid hs1, two keys", jwt.verify_at(mk(GOOD), two, v, NOW))
+    let rotated = jwt.keyset().add("hs1", jwt.Hmac(auth.secret_str("another-key-another-key-another-key"))).add("hs1", jwt.Hmac(hs_secret()))
+    show("two keys with the same kid", jwt.verify_at(mk(GOOD), rotated, v, NOW))
+    let pinned = jwt.keyset().add_for("hs1", jwt.HS512, jwt.Hmac(auth.secret(lit("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"))))
+    show("key pinned to HS512, token HS256", jwt.verify_at(forge(r#"{"alg":"HS256","kid":"hs1"}"#, GOOD, lit("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")), pinned, jwt.validation(List[jwt.HS256, jwt.HS512]), NOW))
+    show("no keys", jwt.verify_at(mk(GOOD), jwt.keyset(), v, NOW))
+
+    let mut big = String.from(r#"{"exp":1800000600,"pad":""#)
+    for i in 0..8200 { big.push_str("a") }
+    big.push_str(r#""}"#)
+    let t = jwt.sign(jwt.HS256, jwt.SignHmac(hs_secret()), lit("hs1"), big.bytes()).unwrap()
+    show_s("a token of {t.len()} bytes", jwt.verify_at(t, hs_keys(), v, NOW))
+    let mut roomy = hs_only()
+    roomy.max_size = 16384
+    show("the same with max_size 16384", jwt.verify_at(t, hs_keys(), roomy, NOW))
+    let mut tiny = hs_only()
+    tiny.max_size = 20
+    show("max_size 20", jwt.verify_at(mk(GOOD), hs_keys(), tiny, NOW))
+    // a deeply nested payload is refused by the parser's depth limit, not by the stack
+    let mut deep = String.from(r#"{"exp":1800000600,"d":"#)
+    for i in 0..40 { deep.push_str("[") }
+    for i in 0..40 { deep.push_str("]") }
+    deep.push_str(r#"}"#)
+    show("payload nested 40 deep", jwt.verify_at(forged_s(String.from(r#"{"alg":"HS256","kid":"hs1"}"#), deep), hs_keys(), v, NOW))
+    show("empty token", jwt.verify_at(List.new(), hs_keys(), v, NOW))
+    show("only dots", jwt.verify_at(lit(".."), hs_keys(), v, NOW))
+}
+
+fn jwks() uses io {
+    print("-- JWK sets")
+    let doc = "{{\"keys\":[{vectors.OSSL_RSA_JWK},{vectors.OSSL_P256_JWK},{vectors.OSSL_P384_JWK},{vectors.OSSL_ED25519_JWK},{vectors.RFC7520_OCT_JWK},{vectors.RFC7515_A4_JWK},{{\"kty\":\"RSA\",\"use\":\"enc\",\"n\":\"AQAB\",\"e\":\"AQAB\"}},{{\"kty\":\"future\"}},{{\"kty\":\"OKP\",\"crv\":\"X25519\",\"x\":\"AA\"}},{{\"kty\":\"EC\",\"crv\":\"secp256k1\",\"x\":\"AA\",\"y\":\"AA\"}},{{\"kty\":\"RSA\",\"alg\":\"RSA-OAEP\",\"n\":\"AQAB\",\"e\":\"AQAB\"}},{{\"kty\":\"RSA\",\"key_ops\":[\"encrypt\"],\"n\":\"AQAB\",\"e\":\"AQAB\"}}]}}"
+    show_set("a set of 12 keys, 4 usable", jwt.parse_jwks(doc.bytes(), jwt.jwk_options()))
+    show_set("the same with allow_oct", jwt.parse_jwks(doc.bytes(), jwt.JwkOptions(true, 64)))
+    show_set("max_keys 3", jwt.parse_jwks(doc.bytes(), jwt.JwkOptions(false, 3)))
+    let keys = jwt.parse_jwks(doc.bytes(), jwt.jwk_options()).unwrap()
+    show("EdDSA through the set", jwt.verify_at(lit(vectors.OSSL_EDDSA), keys, expect(List[jwt.EdDSA]), NOW))
+    show_set("not JSON", jwt.parse_jwks(lit("keys"), jwt.jwk_options()))
+    show_set("an array", jwt.parse_jwks(lit("[]"), jwt.jwk_options()))
+    show_set("no keys member", jwt.parse_jwks(lit(r#"{"key":[]}"#), jwt.jwk_options()))
+    show_set("keys an object", jwt.parse_jwks(lit(r#"{"keys":{}}"#), jwt.jwk_options()))
+    show_set("empty keys", jwt.parse_jwks(lit(r#"{"keys":[]}"#), jwt.jwk_options()))
+    show_set("a key that is a string", jwt.parse_jwks(lit(r#"{"keys":["k"]}"#), jwt.jwk_options()))
+    show_set("no kty", jwt.parse_jwks(lit(r#"{"keys":[{"n":"AQAB"}]}"#), jwt.jwk_options()))
+    show_set("RSA without e", jwt.parse_jwks(lit(r#"{"keys":[{"kty":"RSA","n":"AQAB"}]}"#), jwt.jwk_options()))
+    show_set("RSA n with padding", jwt.parse_jwks(lit(r#"{"keys":[{"kty":"RSA","n":"AQAB==","e":"AQAB"}]}"#), jwt.jwk_options()))
+    show_set("RSA with d", jwt.parse_jwks(in_set(vectors.RFC7515_A2_PRIVATE_JWK), jwt.jwk_options()))
+    show_set("EC x of 31 bytes", jwt.parse_jwks(lit(r#"{"keys":[{"kty":"EC","crv":"P-256","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","y":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE"}]}"#), jwt.jwk_options()))
+    show_set("EC with d", jwt.parse_jwks(lit(r#"{"keys":[{"kty":"EC","crv":"P-256","x":"AA","y":"AA","d":"AA"}]}"#), jwt.jwk_options()))
+    show_set("Ed25519 x of 31 bytes", jwt.parse_jwks(lit(r#"{"keys":[{"kty":"OKP","crv":"Ed25519","x":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]}"#), jwt.jwk_options()))
+    show_set("a repeated member name", jwt.parse_jwks(lit(r#"{"keys":[{"kty":"OKP","kty":"RSA"}]}"#), jwt.jwk_options()))
+    show_set("an RSA key with alg ES256", jwt.parse_jwks(in_set_s(strings.replace(vectors.OSSL_RSA_JWK, r#""kid""#, r#""alg":"ES256","kid""#)), jwt.jwk_options()))
+    show_set("kid a number", jwt.parse_jwks(lit(r#"{"keys":[{"kty":"OKP","crv":"Ed25519","kid":7,"x":"AA"}]}"#), jwt.jwk_options()))
+
+    // what an issuer publishes: the public keys only, and they parse back to keys that verify
+    let mut mine = jwt.keyset().add("hmac-never-published", jwt.Hmac(hs_secret()))
+    for (a, k) in signers() {
+        if !jwt.is_symmetric(a) && (a == jwt.RS256 || a == jwt.ES256 || a == jwt.ES384 || a == jwt.EdDSA) {
+            mine = mine.add_for(jwt.alg_name(a), a, jwt.verifying_key(k).unwrap())
+        }
+    }
+    let published = jwt.jwks_json(mine)
+    let back = jwt.parse_jwks(published, jwt.JwkOptions(true, 64)).unwrap()
+    let mentions = bytes.find(published, lit("hmac-never-published"), 0).is_some()
+    print("published {back.len()} of {mine.len()} keys; mentions the HMAC key: {mentions}")
+    for (a, k) in signers() {
+        if a == jwt.RS256 || a == jwt.ES256 || a == jwt.ES384 || a == jwt.EdDSA {
+            let t = jwt.sign(a, k, lit(jwt.alg_name(a)), lit(GOOD)).unwrap()
+            show_s("{jwt.alg_name(a)} through the published set", jwt.verify_at(t, back, jwt.validation(List[a]), NOW))
+        }
+    }
+    let ps = jwt.sign(jwt.PS256, signers()[6].1, lit("RS256"), lit(GOOD)).unwrap()
+    show("PS256 with the key published for RS256", jwt.verify_at(ps, back, jwt.validation(List[jwt.RS256, jwt.PS256]), NOW))
+}
+
+fn printing() uses io {
+    print("-- what printing a key shows")
+    print(jwt.Hmac(hs_secret()))
+    for (a, k) in signers() {
+        if a == jwt.HS256 || a == jwt.RS256 || a == jwt.ES256 || a == jwt.EdDSA { print(k) }
+    }
+    print(hs_keys())
+    for name in ["HS256", "RS256", "ES256", "EdDSA", "ES512", "ES256K", "none", "RS1", "HS256\n"] {
+        print("alg_of({name.len()} bytes): {jwt.alg_of(lit(name))}")
+    }
+}
+
+fn main() uses io {
+    rfc7515()
+    rfc7520()
+    rfc8037()
+    openssl_tokens()
+    round_trips()
+    alg_none()
+    confusion()
+    tampering()
+    claims()
+    shape()
+    jwks()
+    printing()
+}

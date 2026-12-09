@@ -1,0 +1,25 @@
+[package]
+name = "auth"
+version = "0.10.0"
+eider = "0.10"
+description = "Authentication: JWT (JWS, JWK), PBKDF2 password hashing in PHC format, and an OAuth 2.0 / OpenID Connect client (authorization code with PKCE), on the toolchain's crypto package"
+
+# JWT headers and claims, JWK sets, token responses and discovery documents; json is pure, so it
+# is granted nothing
+[deps.json]
+git = "https://github.com/klxdev/eider-json.git"
+version = "0.10.0"
+
+# the HTTP client under auth.httpfetch (the only module that imports it): the calls to the token
+# endpoint, the discovery document and the JWKS. Programs that use only auth.jwt and auth.password
+# load none of it.
+[deps.http]
+git = "https://github.com/klxdev/eider-http.git"
+version = "0.10.0"
+uses = ["clock", "fs", "io", "net", "threads"]
+
+# the primitives (HMAC, RSA, ECDSA, Ed25519, SHA-2, randomness, constant-time compare): the
+# toolchain's own package and its libcrypto backend
+[deps.crypto]
+toolchain = true
+uses = ["io"]

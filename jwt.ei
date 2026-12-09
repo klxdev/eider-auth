@@ -1,0 +1,1088 @@
+//! auth/jwt: JSON Web Tokens (RFC 7519) as compact JSON Web Signatures (RFC 7515), with the
+//! algorithms of RFC 7518 and RFC 8037 that the toolchain's crypto package provides, and JSON
+//! Web Keys (RFC 7517). The rules follow RFC 8725 (JWT Best Current Practices).
+//!
+//!     let keys = jwt.keyset().add("2026-12", jwt.Hmac(auth.secret(key_bytes)))
+//!     let mut v = jwt.validation([jwt.HS256])          // the accepted algorithms: no default
+//!     v.issuer = Some("https://issuer.example".bytes())
+//!     v.audience = Some("my-api".bytes())
+//!     match jwt.verify(token, keys, v) {
+//!         Ok(claims) => ... claims.subject() ...
+//!         Err(e) => ... jwt.error_text(e) ...            // for the log, not for the client
+//!     }
+//!
+//! What verification refuses, and why:
+//! - An algorithm that is not in the caller's list (RFC 8725 section 3.1). `none` is not an
+//!   algorithm here: no spelling of it parses, and an empty list accepts nothing.
+//! - An algorithm that does not fit the type of the key (RFC 8725 section 3.1 and 2.1): an
+//!   HMAC key takes HS256/384/512 only, an RSA key RS* and PS*, a P-256 key ES256, a P-384
+//!   key ES384, an Ed25519 key EdDSA. The token cannot make an RSA public key act as an HMAC
+//!   secret. A key set entry may also name the one algorithm it is for (a JWK's `alg`).
+//! - An HMAC key shorter than the hash output (RFC 7518 section 3.2) and an RSA key under
+//!   2048 bits (RFC 7518 section 3.3; the crypto package refuses those).
+//! - A token that names a `kid` the key set does not hold (no other key is tried), and a
+//!   token without `kid` when the set has more than one key.
+//! - Keys named by the token itself: `jwk`, `jku`, `x5u` and `x5c` in the header are never
+//!   read (RFC 8725 section 3.10).
+//! - `crit` (RFC 7515 section 4.1.11: a critical extension this code does not implement) and
+//!   `b64` (RFC 7797).
+//! - base64url with padding, other characters or non-zero unused bits (RFC 7515 section 2).
+//! - A header or payload that is not one JSON object, or that repeats a member name (RFC 7515
+//!   section 4, RFC 7519 section 4: "MUST be unique").
+//! - More than `max_size` bytes (default 8192), before anything is decoded.
+//! The signature is checked before the payload is parsed. MACs are compared in constant time
+//! (the crypto backend's CRYPTO_memcmp).
+//!
+//! Claims (RFC 7519 section 4.1), after the signature: `exp` (required unless
+//! `require_exp = false`; refused at and after that second), `nbf`, `iat` not in the future,
+//! each with `leeway` seconds; `iss` equal to `issuer` when set; `aud` (a string or an array)
+//! containing `audience`. A token that carries `aud` is refused when no audience is expected
+//! (RFC 7519 section 4.1.3) unless `ignore_audience` is set.
+//!
+//! Not here: JWE (encrypted tokens), nested JWTs, the JSON serializations of JWS, detached
+//! payloads, ES256K, ES512 (the crypto package has no P-521) and Ed448.
+
+import std.bytes
+import std.time
+import crypto
+import json
+import auth
+
+fn lit(s: str) -> List[u8] { s.bytes() }
+
+// ---- algorithms
+
+/// A JWS algorithm (RFC 7518 section 3.1, RFC 8037 section 3.1): HMAC with SHA-2 (HS),
+/// RSASSA-PKCS1-v1_5 (RS), RSASSA-PSS (PS), ECDSA on P-256 and P-384 (ES) and Ed25519 (EdDSA).
+pub type Alg = | HS256 | HS384 | HS512 | RS256 | RS384 | RS512 | PS256 | PS384 | PS512 | ES256 | ES384 | EdDSA
+
+/// The `alg` value of an algorithm.
+pub fn alg_name(a: Alg) -> str {
+    match a {
+        HS256 => "HS256"
+        HS384 => "HS384"
+        HS512 => "HS512"
+        RS256 => "RS256"
+        RS384 => "RS384"
+        RS512 => "RS512"
+        PS256 => "PS256"
+        PS384 => "PS384"
+        PS512 => "PS512"
+        ES256 => "ES256"
+        ES384 => "ES384"
+        EdDSA => "EdDSA"
+    }
+}
+
+fn all_algs() -> List[Alg] { List[HS256, HS384, HS512, RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, EdDSA] }
+
+/// The algorithm with the `alg` value `name`: exact and case-sensitive, as RFC 7518 spells
+/// them. None for `none` in any spelling and for everything this module does not implement.
+pub fn alg_of(name: List[u8]) -> Option[Alg] {
+    for a in all_algs() {
+        if bytes.eq(name, lit(alg_name(a))) { return Some(a) }
+    }
+    None
+}
+
+fn hash_of(a: Alg) -> crypto.Hash {
+    match a {
+        HS256 => crypto.Sha256
+        RS256 => crypto.Sha256
+        PS256 => crypto.Sha256
+        ES256 => crypto.Sha256
+        HS384 => crypto.Sha384
+        RS384 => crypto.Sha384
+        PS384 => crypto.Sha384
+        ES384 => crypto.Sha384
+        HS512 => crypto.Sha512
+        RS512 => crypto.Sha512
+        PS512 => crypto.Sha512
+        EdDSA => crypto.Sha512
+    }
+}
+
+/// The hash an algorithm signs with (Ed25519 uses SHA-512 inside): what OpenID Connect's
+/// `at_hash` is computed with.
+pub fn alg_hash(a: Alg) -> crypto.Hash { hash_of(a) }
+
+fn is_hs(a: Alg) -> bool { a == HS256 || a == HS384 || a == HS512 }
+fn is_rs(a: Alg) -> bool { a == RS256 || a == RS384 || a == RS512 }
+fn is_ps(a: Alg) -> bool { a == PS256 || a == PS384 || a == PS512 }
+
+/// Whether `a` is an HMAC algorithm (the verifier holds the signing key).
+pub fn is_symmetric(a: Alg) -> bool { is_hs(a) }
+
+/// Whether the linked crypto backend provides what `a` needs.
+pub fn available(a: Alg) -> bool {
+    if is_hs(a) { return crypto.supports(crypto.Hmac(hash_of(a))) }
+    if is_rs(a) { return crypto.supports(crypto.RsaPkcs1Signing) }
+    if is_ps(a) { return crypto.supports(crypto.RsaPssSigning) }
+    match a {
+        ES256 => crypto.supports(crypto.P256Signing)
+        ES384 => crypto.supports(crypto.P384Signing)
+        EdDSA => crypto.supports(crypto.Ed25519Signing)
+        _ => false
+    }
+}
+
+// ---- keys
+
+/// A key that verifies: an HMAC secret, an RSA public key, an EC public key on P-256 or
+/// P-384, or an Ed25519 public key.
+pub type Key = | Hmac(secret: auth.Secret) | Rsa(key: crypto.RsaPublic) | Ec(key: crypto.EcPublic) | Ed25519(key: crypto.Ed25519Public)
+
+/// A key that signs. Its text (`print`, `to_string`) names the kind of key and nothing else.
+pub type SigningKey = | SignHmac(secret: auth.Secret) | SignRsa(key: crypto.RsaPrivate) | SignEc(key: crypto.EcSecret) | SignEd25519(seed: crypto.Ed25519Seed)
+
+impl Show for SigningKey {
+    fn show(self, inout out: String) {
+        match self {
+            SignHmac(_) => out.push_str("SignHmac(<secret>)")
+            SignRsa(_) => out.push_str("SignRsa(<secret>)")
+            SignEc(_) => out.push_str("SignEc(<secret>)")
+            SignEd25519(_) => out.push_str("SignEd25519(<secret>)")
+        }
+    }
+}
+
+// RFC 7518 section 3.2: "A key of the same size as the hash output (for instance, 256 bits for
+// HS256) or larger MUST be used with this algorithm."
+fn hmac_len_ok(a: Alg, n: usize) -> bool { n >= crypto.hash_len(hash_of(a)) }
+
+/// Whether `a` may be used with `k`. The type of the key decides, never the token (RFC 8725
+/// section 3.1).
+pub fn key_allows(k: Key, a: Alg) -> bool {
+    match k {
+        Hmac(s) => is_hs(a) && hmac_len_ok(a, s.len())
+        // RFC 7518 sections 3.3 and 3.5: 2048 bits or more
+        Rsa(pk) => (is_rs(a) || is_ps(a)) && crypto.rsa_bits(pk) >= 2048
+        // RFC 7518 section 3.4: ES256 is P-256 with SHA-256, ES384 is P-384 with SHA-384
+        Ec(pk) => match pk.curve {
+            crypto.P256 => a == ES256
+            crypto.P384 => a == ES384
+        }
+        Ed25519(_) => a == EdDSA
+    }
+}
+
+fn signing_allows(k: SigningKey, a: Alg) -> bool {
+    match k {
+        SignHmac(s) => is_hs(a) && hmac_len_ok(a, s.len())
+        SignRsa(sk) => (is_rs(a) || is_ps(a)) && crypto.rsa_bits(crypto.rsa_public_of(sk)) >= 2048
+        SignEc(sk) => match sk.curve {
+            crypto.P256 => a == ES256
+            crypto.P384 => a == ES384
+        }
+        SignEd25519(_) => a == EdDSA
+    }
+}
+
+/// The verifying key of a signing key (for an HMAC key, the same secret).
+pub fn verifying_key(k: SigningKey) -> Result[Key, String] {
+    match k {
+        SignHmac(s) => Ok(Hmac(s))
+        SignRsa(sk) => Ok(Rsa(crypto.rsa_public_of(sk)))
+        SignEc(sk) => {
+            match crypto.ec_public(sk) {
+                Ok(pk) => Ok(Ec(pk))
+                Err(_) => Err(String.from("the EC private key has no public key"))
+            }
+        }
+        SignEd25519(sd) => {
+            match crypto.ed25519_public(sd) {
+                Ok(pk) => Ok(Ed25519(pk))
+                Err(_) => Err(String.from("the Ed25519 seed has no public key"))
+            }
+        }
+    }
+}
+
+/// A key in a key set: its `kid` (empty: none), the one algorithm it may be used with when
+/// it names one (a JWK's `alg`), and the key.
+pub type KeyEntry = { kid: List[u8], alg: Option[Alg], key: Key }
+
+/// The keys a verifier trusts.
+pub type KeySet = { keys: List[KeyEntry] }
+
+/// An empty key set.
+pub fn keyset() -> KeySet { KeySet(List.new()) }
+
+/// A key set of one key without a `kid`: tokens are checked against it whatever `kid` they
+/// name. For a verifier with exactly one key.
+pub fn single(key: Key) -> KeySet { keyset().add("", key) }
+
+impl KeySet {
+    /// The set with `key` added under `kid` ("": no id).
+    fn add(self, kid: str, key: Key) -> KeySet {
+        let mut ks = self.keys.copy()
+        ks.push(KeyEntry(lit(kid), None, key))
+        KeySet(ks)
+    }
+
+    /// The set with `key` added under `kid`, usable only with `alg`.
+    fn add_for(self, kid: str, alg: Alg, key: Key) -> KeySet {
+        let mut ks = self.keys.copy()
+        ks.push(KeyEntry(lit(kid), Some(alg), key))
+        KeySet(ks)
+    }
+
+    /// The number of keys.
+    fn len(self) -> usize { self.keys.len() }
+
+    /// Whether a key has the id `kid`.
+    fn has_kid(self, kid: List[u8]) -> bool {
+        for e in self.keys {
+            if bytes.eq(e.kid, kid) { return true }
+        }
+        false
+    }
+}
+
+// ---- JSON Web Keys (RFC 7517, RFC 7518 section 6, RFC 8037 section 2)
+
+fn jstr(d: json.Doc, id: u32, k: str) -> Option[List[u8]] {
+    let n = json.field(d, id, k)?
+    json.as_str(d, n)
+}
+
+fn has(d: json.Doc, id: u32, k: str) -> bool { json.field(d, id, k).is_some() }
+
+/// What `parse_jwks` accepts. `allow_oct`: whether a symmetric key (`kty` `oct`) is taken; a
+/// symmetric key in a set fetched from an issuer is a mistake or an attack, so the default
+/// is false and such a key is skipped. `max_keys`: more keys than this is an error.
+pub type JwkOptions = { allow_oct: bool, max_keys: usize }
+
+/// The defaults: no symmetric keys, at most 64 keys.
+pub fn jwk_options() -> JwkOptions { JwkOptions(false, 64) }
+
+// one member of a JWK as bytes: base64url, strict
+fn jwk_b64(d: json.Doc, j: u32, name: str) -> Result[List[u8], String] {
+    let text = match jstr(d, j, name) {
+        Some(x) => x
+        None => { return Err("a JWK lacks the member {name}") }
+    }
+    match auth.b64url_decode(text) {
+        Some(b) => Ok(b)
+        None => Err("the member {name} of a JWK is not base64url")
+    }
+}
+
+// `use` (RFC 7517 section 4.2) and `key_ops` (section 4.3): whether the key may verify signatures
+fn jwk_for_signatures(d: json.Doc, j: u32) -> bool {
+    match jstr(d, j, "use") {
+        Some(u) => { if !bytes.eq(u, lit("sig")) { return false } }
+        None => {}
+    }
+    match json.field(d, j, "key_ops") {
+        Some(ops) => {
+            if json.kind(d, ops) != json.ARRAY { return false }
+            let n = json.len(d, ops)
+            let mut i: u32 = 0
+            let mut verify = false
+            while i < n {
+                match json.at(d, ops, i) {
+                    Some(e) => {
+                        match json.as_str(d, e) {
+                            Some(s) => { if bytes.eq(s, lit("verify")) { verify = true } }
+                            None => {}
+                        }
+                    }
+                    None => {}
+                }
+                i += 1
+            }
+            verify
+        }
+        None => true
+    }
+}
+
+// One JWK as a key entry. Ok(None): a key this module has no use for (another purpose, an
+// unknown type, curve or algorithm), which a set may contain (RFC 7517 section 5: "ignore").
+fn jwk_entry(d: json.Doc, j: u32, opt: JwkOptions) -> Result[Option[KeyEntry], String] {
+    if json.kind(d, j) != json.OBJECT { return Err(String.from("a JWK is not an object")) }
+    let kty = match jstr(d, j, "kty") {
+        Some(k) => k
+        None => { return Err(String.from("a JWK lacks the member kty")) }
+    }
+    if !jwk_for_signatures(d, j) { return Ok(None) }
+    let kid = match json.field(d, j, "kid") {
+        Some(n) => {
+            match json.as_str(d, n) {
+                Some(s) => s
+                None => { return Err(String.from("the kid of a JWK is not a string")) }
+            }
+        }
+        None => List.new()
+    }
+    let mut pin: Option[Alg] = None
+    match json.field(d, j, "alg") {
+        Some(n) => {
+            let name = match json.as_str(d, n) {
+                Some(s) => s
+                None => { return Err(String.from("the alg of a JWK is not a string")) }
+            }
+            match alg_of(name) {
+                Some(x) => { pin = Some(x) }
+                None => { return Ok(None) }
+            }
+        }
+        None => {}
+    }
+    let key: Key = if bytes.eq(kty, lit("RSA")) {
+        // a public key set must not carry private parameters (RFC 7518 section 6.3.2)
+        if has(d, j, "d") || has(d, j, "p") || has(d, j, "q") { return Err(String.from("an RSA JWK carries private key parameters")) }
+        let n = jwk_b64(d, j, "n")?
+        let e = jwk_b64(d, j, "e")?
+        match crypto.rsa_public_from_ne(n, e) {
+            Ok(k) => Rsa(k)
+            Err(_) => { return Err(String.from("an RSA JWK is not a usable key (2048 to 8192 bits, an odd exponent)")) }
+        }
+    } else if bytes.eq(kty, lit("EC")) {
+        if has(d, j, "d") { return Err(String.from("an EC JWK carries a private key")) }
+        let crv = match jstr(d, j, "crv") {
+            Some(x) => x
+            None => { return Err(String.from("an EC JWK lacks the member crv")) }
+        }
+        let curve = if bytes.eq(crv, lit("P-256")) { crypto.P256 } else if bytes.eq(crv, lit("P-384")) { crypto.P384 } else { return Ok(None) }
+        let size = crypto.ec_scalar_len(curve)
+        let x = jwk_b64(d, j, "x")?
+        let y = jwk_b64(d, j, "y")?
+        // RFC 7518 section 6.2.1.2: the full size of a coordinate, leading zeros included
+        if x.len() != size || y.len() != size { return Err(String.from("a coordinate of an EC JWK has the wrong length")) }
+        let mut pt: List[u8] = List.new()
+        pt.push(4)
+        bytes.append(inout pt, x)
+        bytes.append(inout pt, y)
+        match crypto.ec_public_key(curve, pt) {
+            Ok(k) => Ec(k)
+            Err(_) => { return Err(String.from("an EC JWK is not a public key")) }
+        }
+    } else if bytes.eq(kty, lit("OKP")) {
+        if has(d, j, "d") { return Err(String.from("an OKP JWK carries a private key")) }
+        let crv = match jstr(d, j, "crv") {
+            Some(x) => x
+            None => { return Err(String.from("an OKP JWK lacks the member crv")) }
+        }
+        if !bytes.eq(crv, lit("Ed25519")) { return Ok(None) }
+        let x = jwk_b64(d, j, "x")?
+        match crypto.ed25519_public_key(x) {
+            Ok(k) => Ed25519(k)
+            Err(_) => { return Err(String.from("an Ed25519 JWK is not 32 bytes")) }
+        }
+    } else if bytes.eq(kty, lit("oct")) {
+        if !opt.allow_oct { return Ok(None) }
+        let k = jwk_b64(d, j, "k")?
+        if k.len() == 0 { return Err(String.from("an oct JWK is empty")) }
+        Hmac(auth.secret(k))
+    } else {
+        return Ok(None)
+    }
+    match pin {
+        Some(a) => { if !key_allows(key, a) { return Err(String.from("the alg of a JWK does not fit its key")) } }
+        None => {}
+    }
+    Ok(Some(KeyEntry(kid, pin, key)))
+}
+
+fn jwk_limits() -> json.Limits { json.Limits(1048576, 8, 65536, 1024, false) }
+
+/// The keys of a JWK Set document (RFC 7517 section 5), `{"keys":[...]}`. Understood: `RSA`
+/// (n, e), `EC` on P-256 and P-384 (x, y), `OKP` with Ed25519 (x), and `oct` (k) when
+/// `opt.allow_oct`. A key for another purpose (`use` other than `sig`, `key_ops` without
+/// `verify`) or of a type, curve or `alg` this module does not know is skipped, as RFC 7517
+/// section 5 asks. A key of a known type that is malformed, a key with private parameters, a
+/// repeated member name and a document over 1 MiB are errors. `kid` and `alg` are kept; the
+/// `alg` restricts the entry. The error text never contains key material.
+///
+/// An EC key's point is checked to be on its curve when it is first used to verify: a JWK
+/// with an off-curve point parses, and every signature under it fails.
+pub fn parse_jwks(src: List[u8], opt: JwkOptions) -> Result[KeySet, String] {
+    let doc = match json.parse_with(src, jwk_limits()) {
+        Ok(d) => d
+        Err(_) => { return Err(String.from("the JWK Set is not valid JSON (or repeats a member name)")) }
+    }
+    if json.kind(doc, doc.root) != json.OBJECT { return Err(String.from("the JWK Set is not an object")) }
+    let arr = match json.field(doc, doc.root, "keys") {
+        Some(a) => a
+        None => { return Err(String.from("the JWK Set lacks the member keys")) }
+    }
+    if json.kind(doc, arr) != json.ARRAY { return Err(String.from("the keys of the JWK Set are not an array")) }
+    let n = json.len(doc, arr)
+    if (n as usize) > opt.max_keys { return Err(String.from("the JWK Set has too many keys")) }
+    let mut out: List[KeyEntry] = List.new()
+    let mut i: u32 = 0
+    while i < n {
+        let j = match json.at(doc, arr, i) {
+            Some(x) => x
+            None => { return Err(String.from("the JWK Set is malformed")) }
+        }
+        i += 1
+        match jwk_entry(doc, j, opt)? {
+            Some(e) => out.push(e)
+            None => {}
+        }
+    }
+    Ok(KeySet(out))
+}
+
+/// One JWK (RFC 7517 section 4) as a key entry, by the rules of `parse_jwks`; None in the
+/// Ok for a key that a set would skip.
+pub fn parse_jwk(src: List[u8], opt: JwkOptions) -> Result[Option[KeyEntry], String] {
+    let doc = match json.parse_with(src, jwk_limits()) {
+        Ok(d) => d
+        Err(_) => { return Err(String.from("the JWK is not valid JSON (or repeats a member name)")) }
+    }
+    jwk_entry(doc, doc.root, opt)
+}
+
+fn put_member(inout w: json.Writer, name: str, value: List[u8]) {
+    w.key(lit(name))
+    w.string(value)
+}
+
+fn slice(b: List[u8], from: usize, to: usize) -> List[u8] {
+    let mut out: List[u8] = List.new()
+    let mut i = from
+    while i < to {
+        out.push(b[i])
+        i += 1
+    }
+    out
+}
+
+// one public JWK into `w`; false (and nothing written) for an HMAC key
+fn write_jwk(inout w: json.Writer, e: KeyEntry) -> bool {
+    match e.key {
+        Hmac(_) => { return false }
+        _ => {}
+    }
+    w.begin_object()
+    match e.key {
+        Hmac(_) => {}
+        Rsa(pk) => {
+            put_member(inout w, "kty", lit("RSA"))
+            put_member(inout w, "n", auth.b64url(crypto.rsa_modulus(pk)))
+            put_member(inout w, "e", auth.b64url(crypto.rsa_exponent(pk)))
+        }
+        Ec(pk) => {
+            let size = crypto.ec_scalar_len(pk.curve)
+            put_member(inout w, "kty", lit("EC"))
+            let crv = match pk.curve {
+                crypto.P256 => "P-256"
+                crypto.P384 => "P-384"
+            }
+            put_member(inout w, "crv", lit(crv))
+            put_member(inout w, "x", auth.b64url(slice(pk.bytes, 1, 1 + size)))
+            put_member(inout w, "y", auth.b64url(slice(pk.bytes, 1 + size, 1 + 2 * size)))
+        }
+        Ed25519(pk) => {
+            put_member(inout w, "kty", lit("OKP"))
+            put_member(inout w, "crv", lit("Ed25519"))
+            put_member(inout w, "x", auth.b64url(pk.bytes))
+        }
+    }
+    put_member(inout w, "use", lit("sig"))
+    if e.kid.len() > 0 { put_member(inout w, "kid", e.kid) }
+    match e.alg {
+        Some(a) => put_member(inout w, "alg", lit(alg_name(a)))
+        None => {}
+    }
+    w.end_object()
+    true
+}
+
+/// The public keys of `keys` as a JWK Set document, for an issuer to publish. HMAC keys are
+/// left out: a secret is never written.
+pub fn jwks_json(keys: KeySet) -> List[u8] {
+    let mut w = json.writer()
+    w.begin_object()
+    w.key(lit("keys"))
+    w.begin_array()
+    for e in keys.keys {
+        let wrote = write_jwk(inout w, e)
+    }
+    w.end_array()
+    w.end_object()
+    w.out
+}
+
+// ---- errors
+
+/// Why a token was refused. The text (`error_text`) is for the log; a client should learn
+/// only that the token is invalid. No variant carries bytes of the token or of a key.
+pub type Error =
+    | TooLarge
+    | Malformed(why: str)
+    | NoAlgorithms
+    | UnsupportedAlg
+    | DisallowedAlg
+    | KeyNotFound
+    | KeyMismatch
+    | BadSignature
+    | Expired
+    | NotYetValid
+    | IssuedInFuture
+    | TooOld
+    | WrongIssuer
+    | WrongAudience
+    | WrongType
+    | MissingClaim(name: str)
+
+/// A short description of why a token was refused.
+pub fn error_text(e: Error) -> String {
+    match e {
+        TooLarge => String.from("token too large")
+        Malformed(w) => "malformed token: {w}"
+        NoAlgorithms => String.from("the validation accepts no algorithm")
+        UnsupportedAlg => String.from("unsupported algorithm")
+        DisallowedAlg => String.from("algorithm not in the accepted list")
+        KeyNotFound => String.from("no key for the token")
+        KeyMismatch => String.from("the algorithm does not fit the key")
+        BadSignature => String.from("bad signature")
+        Expired => String.from("token expired")
+        NotYetValid => String.from("token not yet valid")
+        IssuedInFuture => String.from("token issued in the future")
+        TooOld => String.from("token issued too long ago")
+        WrongIssuer => String.from("wrong issuer")
+        WrongAudience => String.from("wrong audience")
+        WrongType => String.from("wrong token type")
+        MissingClaim(n) => "missing claim {n}"
+    }
+}
+
+// ---- JWS verification
+
+/// A verified compact JWS: its protected header, its payload bytes, the algorithm and the
+/// `kid` it named (empty: none).
+pub type Jws = { header: json.Doc, payload: List[u8], alg: Alg, kid: List[u8] }
+
+fn header_limits() -> json.Limits { json.Limits(16384, 8, 8192, 64, false) }
+
+// The keys of `keys` that the token may be checked with. A `kid` in the token selects the
+// entries with that id and nothing else; without one the set must hold exactly one key.
+// An entry without an id (`single`) answers for any `kid`.
+fn candidates(keys: KeySet, kid: List[u8], a: Alg) -> Result[List[Key], Error] {
+    let mut named: List[KeyEntry] = List.new()
+    if kid.len() == 0 {
+        if keys.keys.len() != 1 { return Err(KeyNotFound) }
+        named.push(keys.keys[0])
+    } else {
+        for e in keys.keys {
+            if bytes.eq(e.kid, kid) { named.push(e) }
+        }
+        if named.len() == 0 && keys.keys.len() == 1 && keys.keys[0].kid.len() == 0 { named.push(keys.keys[0]) }
+    }
+    if named.len() == 0 { return Err(KeyNotFound) }
+    let mut out: List[Key] = List.new()
+    for e in named {
+        let pinned = match e.alg {
+            Some(p) => p == a
+            None => true
+        }
+        if pinned && key_allows(e.key, a) { out.push(e.key) }
+    }
+    if out.len() == 0 { return Err(KeyMismatch) }
+    Ok(out)
+}
+
+fn check_sig(a: Alg, k: Key, msg: List[u8], sig: List[u8]) -> bool {
+    if !key_allows(k, a) { return false }
+    let h = hash_of(a)
+    match k {
+        Hmac(s) => {
+            // recompute and compare in constant time (RFC 7515 Appendix A.1.2, RFC 8725 section 3.3)
+            match crypto.hmac(crypto.hmac_key(h, s.expose()), msg) {
+                Ok(t) => t.matches(sig)
+                Err(_) => false
+            }
+        }
+        Rsa(pk) => {
+            if is_rs(a) {
+                crypto.rsa_pkcs1_verify(pk, h, msg, crypto.rsa_signature(sig))
+            } else {
+                // RFC 7518 section 3.5: MGF1 with the same hash, a salt as long as the hash output
+                crypto.rsa_pss_verify(pk, h, crypto.hash_len(h), msg, crypto.rsa_signature(sig))
+            }
+        }
+        Ec(pk) => {
+            // RFC 7518 section 3.4: R || S, each the size of the curve order (64 or 96 bytes), not DER
+            match crypto.ec_signature_raw(pk.curve, sig) {
+                Ok(s) => crypto.ec_verify(pk, h, msg, s)
+                Err(_) => false
+            }
+        }
+        Ed25519(pk) => {
+            match crypto.ed25519_signature(sig) {
+                Ok(s) => crypto.ed25519_verify(pk, msg, s)
+                Err(_) => false
+            }
+        }
+    }
+}
+
+/// Verifies a compact JWS (RFC 7515 section 5.2) and returns its payload, which need not be
+/// JSON. `algs` is the list of accepted algorithms; `max_size` the longest token read. The
+/// order: size, the three parts, the header, the algorithm against `algs`, the key by `kid`
+/// and by key type, the signature. Nothing of the payload is looked at before the signature
+/// is valid.
+pub fn verify_jws(token: List[u8], keys: KeySet, algs: List[Alg], max_size: usize) -> Result[Jws, Error] {
+    if algs.len() == 0 { return Err(NoAlgorithms) }
+    if token.len() > max_size { return Err(TooLarge) }
+    let parts = bytes.split(token, 46)
+    // five parts would be a JWE (RFC 7516), which this module does not read
+    if parts.len() != 3 { return Err(Malformed("not three parts separated by dots")) }
+    if parts[0].len() == 0 || parts[1].len() == 0 { return Err(Malformed("an empty header or payload")) }
+    let hb = match auth.b64url_decode(parts[0]) {
+        Some(x) => x
+        None => { return Err(Malformed("the header is not base64url")) }
+    }
+    let header = match json.parse_with(hb, header_limits()) {
+        Ok(d) => d
+        Err(_) => { return Err(Malformed("the header is not valid JSON or repeats a member name")) }
+    }
+    if json.kind(header, header.root) != json.OBJECT { return Err(Malformed("the header is not an object")) }
+    // RFC 7515 section 4.1.11: a critical extension that is not understood makes the JWS invalid;
+    // none is understood here
+    if has(header, header.root, "crit") { return Err(Malformed("crit is not supported")) }
+    // RFC 7797: an unencoded payload changes what is signed; refused even without crit
+    if has(header, header.root, "b64") { return Err(Malformed("b64 is not supported")) }
+    let name = match json.field(header, header.root, "alg") {
+        Some(n) => {
+            match json.as_str(header, n) {
+                Some(s) => s
+                None => { return Err(Malformed("alg is not a string")) }
+            }
+        }
+        None => { return Err(Malformed("the header has no alg")) }
+    }
+    let a = match alg_of(name) {
+        Some(x) => x
+        None => { return Err(UnsupportedAlg) }
+    }
+    if !algs.contains(a) { return Err(DisallowedAlg) }
+    let kid = match json.field(header, header.root, "kid") {
+        Some(n) => {
+            match json.as_str(header, n) {
+                Some(s) => s
+                None => { return Err(Malformed("kid is not a string")) }
+            }
+        }
+        None => List.new()
+    }
+    let tries = candidates(keys, kid, a)?
+    if parts[2].len() == 0 { return Err(Malformed("an empty signature")) }
+    let sig = match auth.b64url_decode(parts[2]) {
+        Some(x) => x
+        None => { return Err(Malformed("the signature is not base64url")) }
+    }
+    // the JWS Signing Input (RFC 7515 section 5.1): the two encoded parts as they were sent
+    let mut input = parts[0].copy()
+    input.push(46)
+    bytes.append(inout input, parts[1])
+    let mut good = false
+    for k in tries {
+        if check_sig(a, k, input, sig) { good = true }
+    }
+    if !good { return Err(BadSignature) }
+    let payload = match auth.b64url_decode(parts[1]) {
+        Some(x) => x
+        None => { return Err(Malformed("the payload is not base64url")) }
+    }
+    Ok(Jws(header, payload, a, kid))
+}
+
+// ---- JWT validation
+
+/// What a token must satisfy.
+/// - `algs`: the accepted algorithms. Required; an empty list accepts nothing.
+/// - `issuer`: when Some, `iss` must be exactly this.
+/// - `audience`: when Some, `aud` must be this string or an array containing it. When None, a
+///   token that carries `aud` is refused (RFC 7519 section 4.1.3) unless `ignore_audience`.
+/// - `leeway`: seconds of clock difference forgiven for `exp`, `nbf` and `iat` (0 to 300;
+///   values outside are brought into that range).
+/// - `require_exp` (default true): a token without `exp` is refused.
+/// - `max_age`: when above 0, a token whose `iat` is more than this many seconds ago, or that
+///   has no `iat`, is refused.
+/// - `typ`: when Some, the header's `typ` must be this media type, compared without case and
+///   without a leading `application/` (RFC 7515 section 4.1.9, RFC 8725 section 3.11).
+/// - `max_size`: the longest token read, in bytes (default 8192).
+pub type Validation = {
+    algs: List[Alg],
+    issuer: Option[List[u8]],
+    audience: Option[List[u8]],
+    ignore_audience: bool,
+    leeway: i64,
+    require_exp: bool,
+    max_age: i64,
+    typ: Option[List[u8]],
+    max_size: usize,
+}
+
+/// A validation accepting `algs`: no issuer or audience expected, no leeway, `exp` required,
+/// tokens up to 8192 bytes.
+pub fn validation(algs: List[Alg]) -> Validation { Validation(algs, None, None, false, 0, true, 0, None, 8192) }
+
+/// A verified token: its payload as it was signed (`raw`) and parsed (`doc`), its header,
+/// the algorithm and the `kid` it named.
+pub type Claims = { doc: json.Doc, raw: List[u8], header: json.Doc, alg: Alg, kid: List[u8] }
+
+impl Claims {
+    /// The string claim `name` (None when absent or not a string).
+    fn str(self, name: str) -> Option[List[u8]] { jstr(self.doc, self.doc.root, name) }
+
+    /// The integer claim `name` (None when absent or not an integer).
+    fn int(self, name: str) -> Option[i64] {
+        let n = json.field(self.doc, self.doc.root, name)?
+        json.as_int(self.doc, n)
+    }
+
+    /// The boolean claim `name` (None when absent or not a boolean).
+    fn bool(self, name: str) -> Option[bool] {
+        let n = json.field(self.doc, self.doc.root, name)?
+        json.as_bool(self.doc, n)
+    }
+
+    /// The time claim `name` (`exp`, `nbf`, `iat`, `auth_time`) in seconds, fractions dropped.
+    fn time(self, name: str) -> Option[i64] {
+        let n = json.field(self.doc, self.doc.root, name)?
+        numeric_date(self.doc, n)
+    }
+
+    /// Whether the claim `name` is present.
+    fn has(self, name: str) -> bool { has(self.doc, self.doc.root, name) }
+
+    /// `sub`.
+    fn subject(self) -> Option[List[u8]] { self.str("sub") }
+
+    /// `iss`.
+    fn issuer(self) -> Option[List[u8]] { self.str("iss") }
+
+    /// The values of `aud`: one for a string, the elements for an array, none when absent.
+    fn audiences(self) -> List[List[u8]] {
+        match json.field(self.doc, self.doc.root, "aud") {
+            Some(n) => aud_values(self.doc, n).unwrap_or(List.new())
+            None => List.new()
+        }
+    }
+}
+
+// NumericDate (RFC 7519 section 2): seconds since the epoch as a JSON number, "possibly
+// non-integer". Accepted: digits with an optional fraction, which is dropped. Refused: a
+// sign, an exponent, more than 15 integer digits.
+fn numeric_date(d: json.Doc, n: u32) -> Option[i64] {
+    let t = json.num_text(d, n)?
+    let mut v: i64 = 0
+    let mut i: usize = 0
+    while i < t.len() && t[i] >= 48 && t[i] <= 57 {
+        if i >= 15 { return None }
+        v = v * 10 + ((t[i] - 48) as i64)
+        i += 1
+    }
+    if i == 0 { return None }
+    if i < t.len() {
+        if t[i] != 46 { return None }
+        i += 1
+        if i == t.len() { return None }
+        while i < t.len() {
+            if t[i] < 48 || t[i] > 57 { return None }
+            i += 1
+        }
+    }
+    Some(v)
+}
+
+// `aud` (RFC 7519 section 4.1.3): a string, or an array of strings. None for anything else.
+fn aud_values(d: json.Doc, n: u32) -> Option[List[List[u8]]] {
+    let mut out: List[List[u8]] = List.new()
+    match json.as_str(d, n) {
+        Some(s) => {
+            out.push(s)
+            return Some(out)
+        }
+        None => {}
+    }
+    if json.kind(d, n) != json.ARRAY { return None }
+    let c = json.len(d, n)
+    let mut i: u32 = 0
+    while i < c {
+        let e = json.at(d, n, i)?
+        out.push(json.as_str(d, e)?)
+        i += 1
+    }
+    Some(out)
+}
+
+fn lower(b: List[u8]) -> List[u8] {
+    let mut out: List[u8] = List.new()
+    for c in b {
+        if c >= 65 && c <= 90 { out.push(c + 32) } else { out.push(c) }
+    }
+    out
+}
+
+// a `typ` for comparison: lower case, and without "application/" when nothing else has a slash
+fn typ_norm(t: List[u8]) -> List[u8] {
+    let l = lower(t)
+    let prefix = lit("application/")
+    if bytes.starts_with(l, prefix) {
+        let rest = slice(l, prefix.len(), l.len())
+        if bytes.find_byte(rest, 47, 0).is_none() { return rest }
+    }
+    l
+}
+
+fn clamp_leeway(n: i64) -> i64 {
+    if n < 0 { return 0 }
+    if n > 300 { return 300 }
+    n
+}
+
+fn check_claims(v: Validation, d: json.Doc, now: i64) -> Result[(), Error] {
+    let r = d.root
+    let leeway = clamp_leeway(v.leeway)
+    // RFC 7519 section 4.1.4: "the current date/time MUST be before the expiration date/time"
+    match json.field(d, r, "exp") {
+        Some(n) => {
+            let e = match numeric_date(d, n) {
+                Some(x) => x
+                None => { return Err(Malformed("exp is not a NumericDate")) }
+            }
+            if now >= e + leeway { return Err(Expired) }
+        }
+        None => { if v.require_exp { return Err(MissingClaim("exp")) } }
+    }
+    // RFC 7519 section 4.1.5: "the current date/time MUST be after or equal to the not-before date/time"
+    match json.field(d, r, "nbf") {
+        Some(n) => {
+            let e = match numeric_date(d, n) {
+                Some(x) => x
+                None => { return Err(Malformed("nbf is not a NumericDate")) }
+            }
+            if now + leeway < e { return Err(NotYetValid) }
+        }
+        None => {}
+    }
+    // RFC 7519 section 4.1.6 only defines iat; a token from the future is refused here
+    match json.field(d, r, "iat") {
+        Some(n) => {
+            let e = match numeric_date(d, n) {
+                Some(x) => x
+                None => { return Err(Malformed("iat is not a NumericDate")) }
+            }
+            if now + leeway < e { return Err(IssuedInFuture) }
+            if v.max_age > 0 && now - e > v.max_age + leeway { return Err(TooOld) }
+        }
+        None => { if v.max_age > 0 { return Err(MissingClaim("iat")) } }
+    }
+    // RFC 7519 section 4.1.1: a case-sensitive string
+    match v.issuer {
+        Some(want) => {
+            match json.field(d, r, "iss") {
+                Some(n) => {
+                    match json.as_str(d, n) {
+                        Some(got) => { if !bytes.eq(got, want) { return Err(WrongIssuer) } }
+                        None => { return Err(Malformed("iss is not a string")) }
+                    }
+                }
+                None => { return Err(MissingClaim("iss")) }
+            }
+        }
+        None => {}
+    }
+    // RFC 7519 section 4.1.3: "If the principal processing the claim does not identify itself
+    // with a value in the aud claim when this claim is present, then the JWT MUST be rejected."
+    match json.field(d, r, "aud") {
+        Some(n) => {
+            let have = match aud_values(d, n) {
+                Some(x) => x
+                None => { return Err(Malformed("aud is not a string or an array of strings")) }
+            }
+            match v.audience {
+                Some(want) => {
+                    let mut found = false
+                    for a in have {
+                        if bytes.eq(a, want) { found = true }
+                    }
+                    if !found { return Err(WrongAudience) }
+                }
+                None => { if !v.ignore_audience { return Err(WrongAudience) } }
+            }
+        }
+        None => { if v.audience.is_some() { return Err(MissingClaim("aud")) } }
+    }
+    Ok(())
+}
+
+/// Verifies `token` against `keys` and `v` at the time `now` (seconds since the epoch):
+/// `verify_jws`, then the header's `typ` when `v.typ` is set, then the payload as one JSON
+/// object without repeated names, then the claims.
+pub fn verify_at(token: List[u8], keys: KeySet, v: Validation, now: i64) -> Result[Claims, Error] {
+    let jws = verify_jws(token, keys, v.algs, v.max_size)?
+    match v.typ {
+        Some(want) => {
+            match jstr(jws.header, jws.header.root, "typ") {
+                Some(got) => { if !bytes.eq(typ_norm(got), typ_norm(want)) { return Err(WrongType) } }
+                None => { return Err(WrongType) }
+            }
+        }
+        None => {}
+    }
+    let doc = match json.parse_with(jws.payload, json.Limits(v.max_size as u64, 16, v.max_size as u64, 256, false)) {
+        Ok(d) => d
+        Err(_) => { return Err(Malformed("the payload is not valid JSON or repeats a member name")) }
+    }
+    if json.kind(doc, doc.root) != json.OBJECT { return Err(Malformed("the payload is not an object")) }
+    check_claims(v, doc, now)?
+    Ok(Claims(doc, jws.payload, jws.header, jws.alg, jws.kid))
+}
+
+/// `verify_at` with the current time.
+pub fn verify(token: List[u8], keys: KeySet, v: Validation) -> Result[Claims, Error] uses clock {
+    verify_at(token, keys, v, time.unix_seconds())
+}
+
+// ---- signing
+
+/// The claims of a token to sign, as a JSON object:
+/// `claims().str("iss", ..).int("exp", ..).json()`. Adding a name twice makes `sign` fail.
+pub type ClaimSet = { members: List[List[u8]] }
+
+/// No claims yet.
+pub fn claims() -> ClaimSet { ClaimSet(List.new()) }
+
+fn member(name: str, value: List[u8]) -> List[u8] {
+    let mut m = json.quote(lit(name))
+    m.push(58)
+    bytes.append(inout m, value)
+    m
+}
+
+impl ClaimSet {
+    /// With the string claim `name`.
+    fn str(self, name: str, value: List[u8]) -> ClaimSet {
+        let mut m = self.members.copy()
+        m.push(member(name, json.quote(value)))
+        ClaimSet(m)
+    }
+
+    /// With the integer claim `name` (seconds since the epoch for `exp`, `nbf`, `iat`).
+    fn int(self, name: str, value: i64) -> ClaimSet {
+        let mut m = self.members.copy()
+        m.push(member(name, bytes.from_i64(value)))
+        ClaimSet(m)
+    }
+
+    /// With the boolean claim `name`.
+    fn bool(self, name: str, value: bool) -> ClaimSet {
+        let mut m = self.members.copy()
+        m.push(member(name, lit(if value { "true" } else { "false" })))
+        ClaimSet(m)
+    }
+
+    /// With the claim `name` an array of strings (`aud` with several audiences).
+    fn strs(self, name: str, values: List[List[u8]]) -> ClaimSet {
+        let mut parts: List[List[u8]] = List.new()
+        for s in values { parts.push(json.quote(s)) }
+        let mut arr: List[u8] = List.new()
+        arr.push(91)
+        bytes.append(inout arr, bytes.join(parts, lit(",")))
+        arr.push(93)
+        let mut m = self.members.copy()
+        m.push(member(name, arr))
+        ClaimSet(m)
+    }
+
+    /// The JSON object text.
+    fn json(self) -> List[u8] {
+        let mut out: List[u8] = List.new()
+        out.push(123)
+        bytes.append(inout out, bytes.join(self.members, lit(",")))
+        out.push(125)
+        out
+    }
+}
+
+/// Signs the JWS Signing Input `header`.`payload` (both given as the bytes to encode) with
+/// `key`: the compact serialization of RFC 7515 section 5.1. `header` must be a JSON object
+/// whose `alg` is `a`, without `crit` or `b64`; `key` must fit `a` (`key_allows`' rule,
+/// HMAC key length included). The payload is not interpreted. `sign` is the function for
+/// tokens; this one exists for payloads that are not claims and for the RFCs' examples.
+pub fn sign_jws(a: Alg, key: SigningKey, header: List[u8], payload: List[u8]) -> Result[List[u8], String] uses io {
+    if !signing_allows(key, a) { return Err(String.from("the key does not fit the algorithm (or is too short for it)")) }
+    let hd = match json.parse_with(header, header_limits()) {
+        Ok(d) => d
+        Err(_) => { return Err(String.from("the header is not valid JSON or repeats a member name")) }
+    }
+    if json.kind(hd, hd.root) != json.OBJECT { return Err(String.from("the header is not an object")) }
+    match jstr(hd, hd.root, "alg") {
+        Some(n) => { if !bytes.eq(n, lit(alg_name(a))) { return Err(String.from("the header's alg is not the signing algorithm")) } }
+        None => { return Err(String.from("the header has no alg")) }
+    }
+    if has(hd, hd.root, "crit") || has(hd, hd.root, "b64") { return Err(String.from("crit and b64 are not supported")) }
+    let mut input = auth.b64url(header)
+    input.push(46)
+    bytes.append(inout input, auth.b64url(payload))
+    let hh = hash_of(a)
+    let sig: List[u8] = match key {
+        SignHmac(s) => {
+            match crypto.hmac(crypto.hmac_key(hh, s.expose()), input) {
+                Ok(t) => t.bytes
+                Err(_) => { return Err(String.from("HMAC failed")) }
+            }
+        }
+        SignRsa(sk) => {
+            // RFC 7518 section 3.5: the PSS salt is as long as the hash output
+            let r = if is_rs(a) { crypto.rsa_pkcs1_sign(sk, hh, input) } else { crypto.rsa_pss_sign(sk, hh, crypto.hash_len(hh), input) }
+            match r {
+                Ok(s) => s.bytes
+                Err(_) => { return Err(String.from("RSA signing failed")) }
+            }
+        }
+        SignEc(sk) => {
+            match crypto.ec_sign(sk, hh, input) {
+                Ok(s) => {
+                    // RFC 7518 section 3.4: R || S at the curve's size, not DER
+                    match crypto.ec_signature_to_raw(sk.curve, s) {
+                        Ok(raw) => raw
+                        Err(_) => { return Err(String.from("ECDSA signing failed")) }
+                    }
+                }
+                Err(_) => { return Err(String.from("ECDSA signing failed")) }
+            }
+        }
+        SignEd25519(sd) => {
+            match crypto.ed25519_sign(sd, input) {
+                Ok(s) => s.bytes
+                Err(_) => { return Err(String.from("Ed25519 signing failed")) }
+            }
+        }
+    }
+    input.push(46)
+    bytes.append(inout input, auth.b64url(sig))
+    Ok(input)
+}
+
+/// Signs `payload` (the JSON text of the claims: one object, no repeated names) with `a` and
+/// `key`, with `kid` in the header when it is not empty. The header is
+/// `{"alg":"..","typ":"JWT"[,"kid":".."]}`.
+pub fn sign(a: Alg, key: SigningKey, kid: List[u8], payload: List[u8]) -> Result[List[u8], String] uses io {
+    sign_typed(a, key, kid, lit("JWT"), payload)
+}
+
+/// `sign` with another `typ` (RFC 8725 section 3.11: a type per kind of token, such as
+/// `at+jwt` of RFC 9068, keeps one kind from being accepted as another).
+pub fn sign_typed(a: Alg, key: SigningKey, kid: List[u8], typ: List[u8], payload: List[u8]) -> Result[List[u8], String] uses io {
+    match json.parse_with(payload, json.Limits(1048576, 16, 65536, 1024, false)) {
+        Ok(d) => { if json.kind(d, d.root) != json.OBJECT { return Err(String.from("the claims are not a JSON object")) } }
+        Err(_) => { return Err(String.from("the claims are not valid JSON or repeat a name")) }
+    }
+    let mut w = json.writer()
+    w.begin_object()
+    put_member(inout w, "alg", lit(alg_name(a)))
+    put_member(inout w, "typ", typ)
+    if kid.len() > 0 { put_member(inout w, "kid", kid) }
+    w.end_object()
+    sign_jws(a, key, w.out, payload)
+}

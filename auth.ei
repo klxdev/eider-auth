@@ -1,0 +1,75 @@
+//! auth: what the other modules of eider-auth share: a wrapper for secret bytes that never
+//! prints them, strict base64url, constant-time comparison and random tokens.
+//!
+//! The modules: `auth.jwt` (JWS, JWT, JWK), `auth.password` (password hashing), `auth.oauth`
+//! (the OAuth 2.0 authorization-code client with PKCE), `auth.oidc` (OpenID Connect discovery,
+//! JWKS caching and ID token validation) and `auth.httpfetch` (the HTTP calls through
+//! eider-http's client). README.md says what each one guarantees and what it does not.
+
+import std.encoding
+import crypto
+
+/// Secret bytes: an HMAC key, a client secret, an access or refresh token, a PKCE verifier.
+/// Printing one (`print`, `to_string`, a `{x}` in a string, the derived text of a record that
+/// holds one) gives `<secret>`, never the bytes. `expose()` is the one way to read them, so
+/// `grep -n 'expose()'` lists every place a secret leaves its wrapper. `==` on two secrets
+/// compares in constant time.
+///
+/// What it does not do: the bytes are an ordinary list in memory. They are not zeroed when the
+/// value is dropped and copies of the list are not tracked (the language cannot mark them yet).
+pub type Secret = { bytes: List[u8] }
+
+impl Show for Secret {
+    fn show(self, inout out: String) { out.push_str("<secret>") }
+}
+
+impl Eq for Secret {
+    fn eq(self, other: Secret) -> bool { crypto.ct_equal(self.bytes, other.bytes) }
+}
+
+impl Secret {
+    /// The secret bytes themselves.
+    fn expose(self) -> List[u8] { self.bytes.copy() }
+
+    /// The number of bytes (a length is not treated as secret).
+    fn len(self) -> usize { self.bytes.len() }
+}
+
+/// `b` as a Secret.
+pub fn secret(b: List[u8]) -> Secret { Secret(b) }
+
+/// The text of `s` as a Secret.
+pub fn secret_str(s: str) -> Secret { Secret(s.bytes()) }
+
+/// Whether `a` and `b` are the same bytes, in time that depends only on their lengths (two
+/// values of different lengths are different, and that is decided without reading them).
+pub fn ct_eq(a: List[u8], b: List[u8]) -> bool { crypto.ct_equal(a, b) }
+
+/// base64url without padding (RFC 4648 section 5, RFC 7515 section 2).
+pub fn b64url(b: List[u8]) -> List[u8] { encoding.base64_url(b).bytes() }
+
+/// The bytes of base64url text, strictly: only the URL-safe alphabet, no `=` padding, no
+/// white space, no length that base64 cannot produce, and the unused bits of the last
+/// character zero, so every byte string has exactly one accepted spelling (RFC 7515 section 2
+/// says "with all trailing '=' characters omitted"; RFC 4648 section 3.5 on the unused bits).
+/// None otherwise.
+pub fn b64url_decode(s: List[u8]) -> Option[List[u8]] {
+    match encoding.base64_decode(s, encoding.UrlSafe, encoding.Forbidden) {
+        Ok(b) => Some(b)
+        Err(_) => None
+    }
+}
+
+/// `n` bytes from the crypto backend's random number generator as unpadded base64url text:
+/// a `state`, a `nonce`, a PKCE verifier, a session id. 32 bytes give 43 characters and 256
+/// bits. Err when the generator fails or `n` is 0 or above 1024; nothing weaker is used instead.
+pub fn random_token(n: usize) -> Result[Secret, String] uses io {
+    if n == 0 || n > 1024 { return Err(String.from("a random token has 1 to 1024 bytes")) }
+    match crypto.random_bytes(n) {
+        Ok(b) => {
+            if b.len() != n { return Err(String.from("the random number generator returned too few bytes")) }
+            Ok(Secret(b64url(b)))
+        }
+        Err(_) => Err(String.from("the random number generator failed"))
+    }
+}
