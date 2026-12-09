@@ -1,0 +1,477 @@
+//! auth/oidc: OpenID Connect on top of auth/oauth: the discovery document (OpenID Connect
+//! Discovery 1.0 section 4), the provider's JWK Set with a cache, and ID token validation
+//! (OpenID Connect Core 1.0 section 3.1.3.7).
+//!
+//!     let meta = oidc.discover(fetch, "https://accounts.example".bytes(), oidc.options())?
+//!     let mut provider = oidc.provider(meta, oidc.options())
+//!     let c = provider.client("my-client-id", "https://app.example/callback").with_scopes(["openid", "email"])
+//!     let start = oauth.authorization_request(c, List.new())?
+//!     ...
+//!     let session = provider.complete(fetch, c, pending, query, oidc.id_token_check(), now)?
+//!     ... session.id.subject() ...
+//!
+//! Discovery: the document is fetched from `<issuer>/.well-known/openid-configuration`, and
+//! its `issuer` must be exactly the issuer asked for (Discovery section 4.3), so a document
+//! served for one issuer cannot configure another. Its endpoints and `jwks_uri` must be
+//! `https` URLs.
+//!
+//! The JWK Set cache: the keys are fetched on first use and kept for `jwks_ttl` seconds
+//! (default one hour). A token whose `kid` is not in the cached set makes the set be fetched
+//! again (key rotation), but at most once per `jwks_min_refetch` seconds (default 60), so
+//! tokens with invented key ids cannot make this client hammer the provider. When the set
+//! is older than the ttl and cannot be fetched, validation fails: old keys are not used past
+//! their time. Symmetric keys in the set are never used.
+//!
+//! ID token validation: `validate_id_token` below lists the steps of Core section 3.1.3.7 it
+//! performs. In short: signature by a key of the provider with an algorithm from the
+//! caller's list (default RS256 only), `iss`, `aud`, `azp`, `exp`, `iat`, `sub`, `nonce`,
+//! `acr`, `auth_time`, and `at_hash` when an access token is given.
+//!
+//! Not here: the UserInfo endpoint, encrypted ID tokens (JWE), the implicit and hybrid flows
+//! (`c_hash` is not checked because no flow here delivers a code next to an ID token),
+//! logout (RP-initiated, front- and back-channel), dynamic registration, request objects,
+//! `claims` requests, pairwise subject handling, and aggregated or distributed claims.
+
+import std.bytes
+import crypto
+import json
+import auth
+import auth.jwt
+import auth.oauth
+
+fn lit(s: str) -> List[u8] { s.bytes() }
+
+/// Why discovery, the key set or an ID token failed.
+/// - `Discovery`: the discovery document could not be fetched or is not usable.
+/// - `Keys`: the JWK Set could not be fetched or parsed.
+/// - `Flow`: a step of the OAuth flow failed (see `oauth.Error`).
+/// - `Token`: the ID token is not a valid signed token (see `jwt.Error`).
+/// - `IdToken`: the token is validly signed but breaks a rule of section 3.1.3.7.
+pub type Error =
+    | Discovery(why: String)
+    | Keys(why: String)
+    | Flow(e: oauth.Error)
+    | Token(e: jwt.Error)
+    | IdToken(why: str)
+
+/// A description of the error for the log; no secret is in it.
+pub fn error_text(e: Error) -> String {
+    match e {
+        Discovery(w) => "discovery: {w}"
+        Keys(w) => "JWK Set: {w}"
+        Flow(x) => oauth.error_text(x)
+        Token(x) => "ID token: {jwt.error_text(x)}"
+        IdToken(w) => "ID token: {w}"
+    }
+}
+
+/// Settings of discovery and of the key cache.
+/// - `jwks_ttl`: seconds a fetched JWK Set is used (default 3600).
+/// - `jwks_min_refetch`: the least number of seconds between two fetches of the set that
+///   were caused by an unknown `kid` (default 60).
+/// - `allow_http_loopback`: accept `http://localhost`, `http://127.0.0.1` and `http://[::1]`
+///   for the issuer and its endpoints. For development only.
+/// - `max_document`: the largest discovery document or JWK Set read, in bytes (default 1 MiB).
+pub type Options = { jwks_ttl: i64, jwks_min_refetch: i64, allow_http_loopback: bool, max_document: usize }
+
+/// The defaults: one hour, 60 seconds, https only, 1 MiB.
+pub fn options() -> Options { Options(3600, 60, false, 1048576) }
+
+/// What the discovery document says, as far as this client uses it.
+/// - `id_token_algs`: `id_token_signing_alg_values_supported`, reduced to the algorithms
+///   `auth.jwt` implements.
+/// - `pkce_s256`: Some(true) when `code_challenge_methods_supported` lists `S256`,
+///   Some(false) when the member is there without it, None when the member is absent (the
+///   challenge is sent either way; a server that ignores it gives no PKCE protection).
+/// - `iss_parameter`: `authorization_response_iss_parameter_supported` (RFC 9207).
+pub type Metadata = {
+    issuer: List[u8],
+    authorization_endpoint: List[u8],
+    token_endpoint: List[u8],
+    jwks_uri: List[u8],
+    userinfo_endpoint: Option[List[u8]],
+    id_token_algs: List[jwt.Alg],
+    pkce_s256: Option[bool],
+    iss_parameter: bool,
+}
+
+fn get_json(fetch: oauth.Fetch, url: List[u8], max: usize) -> Result[List[u8], String] {
+    let r = fetch(oauth.Request("GET", url, None, "", List.new()))?
+    if r.status != 200 { return Err("status {r.status}") }
+    if r.body.len() > max { return Err(String.from("the document is too large")) }
+    Ok(r.body)
+}
+
+fn doc_str(d: json.Doc, k: str) -> Option[List[u8]] {
+    let n = json.field(d, d.root, k)?
+    json.as_str(d, n)
+}
+
+fn doc_strs(d: json.Doc, k: str) -> Option[List[List[u8]]] {
+    let n = json.field(d, d.root, k)?
+    if json.kind(d, n) != json.ARRAY { return None }
+    let mut out: List[List[u8]] = List.new()
+    let c = json.len(d, n)
+    let mut i: u32 = 0
+    while i < c {
+        let e = json.at(d, n, i)?
+        out.push(json.as_str(d, e)?)
+        i += 1
+    }
+    Some(out)
+}
+
+/// Where the discovery document of `issuer` is (Discovery section 4.1): the issuer, without
+/// a final `/`, followed by `/.well-known/openid-configuration`.
+pub fn discovery_url(issuer: List[u8]) -> List[u8] {
+    let mut u = issuer.copy()
+    if u.len() > 0 && u[u.len() - 1] == 47 { let dropped = u.pop() }
+    bytes.append(inout u, lit("/.well-known/openid-configuration"))
+    u
+}
+
+/// Reads a discovery document that was fetched for `issuer`. The checks: one JSON object
+/// without repeated names; `issuer` equal to the issuer asked for, byte for byte (Discovery
+/// section 4.3); `authorization_endpoint`, `token_endpoint` and `jwks_uri` present and
+/// https URLs (section 3: REQUIRED members; `token_endpoint` is required for the code flow).
+pub fn parse_metadata(issuer: List[u8], body: List[u8], opt: Options) -> Result[Metadata, Error] {
+    let d = match json.parse_with(body, json.Limits(opt.max_document as u64, 16, 65536, 4096, false)) {
+        Ok(x) => x
+        Err(_) => { return Err(Discovery(String.from("the document is not valid JSON or repeats a member name"))) }
+    }
+    if json.kind(d, d.root) != json.OBJECT { return Err(Discovery(String.from("the document is not an object"))) }
+    match doc_str(d, "issuer") {
+        Some(got) => { if !bytes.eq(got, issuer) { return Err(Discovery(String.from("the document's issuer is not the issuer asked for"))) } }
+        None => { return Err(Discovery(String.from("the document has no issuer"))) }
+    }
+    let mut urls: List[List[u8]] = List.new()
+    for name in ["authorization_endpoint", "token_endpoint", "jwks_uri"] {
+        match doc_str(d, name) {
+            Some(u) => {
+                if !oauth.endpoint_ok(u, opt.allow_http_loopback) { return Err(Discovery("{name} is not an https URL without fragment")) }
+                urls.push(u)
+            }
+            None => { return Err(Discovery("the document has no {name}")) }
+        }
+    }
+    let userinfo = match doc_str(d, "userinfo_endpoint") {
+        Some(u) => { if oauth.endpoint_ok(u, opt.allow_http_loopback) { Some(u) } else { None } }
+        None => None
+    }
+    let mut algs: List[jwt.Alg] = List.new()
+    match doc_strs(d, "id_token_signing_alg_values_supported") {
+        Some(names) => {
+            for n in names {
+                match jwt.alg_of(n) {
+                    Some(a) => algs.push(a)
+                    None => {}
+                }
+            }
+        }
+        None => {}
+    }
+    let pkce: Option[bool] = match doc_strs(d, "code_challenge_methods_supported") {
+        Some(ms) => {
+            let mut found = false
+            for m in ms {
+                if bytes.eq(m, lit("S256")) { found = true }
+            }
+            Some(found)
+        }
+        None => None
+    }
+    let iss_param = match json.field(d, d.root, "authorization_response_iss_parameter_supported") {
+        Some(n) => json.as_bool(d, n).unwrap_or(false)
+        None => false
+    }
+    Ok(Metadata(issuer, urls[0], urls[1], urls[2], userinfo, algs, pkce, iss_param))
+}
+
+/// Fetches and checks the discovery document of `issuer` (an https URL without query or
+/// fragment, exactly as the provider spells it: `https://accounts.example`).
+pub fn discover(fetch: oauth.Fetch, issuer: List[u8], opt: Options) -> Result[Metadata, Error] {
+    // Discovery section 2 (the issuer): https, no query, no fragment
+    if !oauth.endpoint_ok(issuer, opt.allow_http_loopback) || bytes.find_byte(issuer, 63, 0).is_some() {
+        return Err(Discovery(String.from("the issuer is not an https URL without query and fragment")))
+    }
+    match get_json(fetch, discovery_url(issuer), opt.max_document) {
+        Ok(body) => parse_metadata(issuer, body, opt)
+        Err(e) => Err(Discovery(e))
+    }
+}
+
+/// What an ID token must satisfy beyond its signature, issuer, audience and expiry.
+/// - `algs`: the accepted signature algorithms. Default: RS256 only, the default of Core
+///   section 3.1.3.7 step 7. List others the client is registered for. An HS algorithm is
+///   keyed with the client secret (step 8) and so needs a confidential client whose secret
+///   is at least as long as the hash output.
+/// - `nonce`: the nonce of the authentication request; when Some, the token's `nonce` must
+///   equal it (step 11). `complete` fills it from the pending request.
+/// - `max_age`: when Some(n), `auth_time` must be present and at most n seconds (plus
+///   leeway) ago (step 13). Set it when the request carried `max_age`.
+/// - `acr_values`: when not empty, `acr` must be one of them (step 12).
+/// - `access_token`: when Some and the token has `at_hash`, the hash must match (Core
+///   section 3.1.3.8). `complete` fills it from the token response.
+/// - `subject`: when Some, `sub` must equal it: for an ID token from a refresh, which must
+///   be about the same user (Core section 12.2).
+/// - `trusted_audiences`: audiences besides the client id that may appear in `aud` (step 3
+///   refuses "additional audiences not trusted by the Client").
+/// - `max_token_age`: when above 0, an `iat` more than this many seconds ago is refused (step 10).
+/// - `leeway`: clock difference forgiven, in seconds (0 to 300).
+/// - `max_size`: the longest token read (default 16384 bytes).
+pub type IdTokenCheck = {
+    algs: List[jwt.Alg],
+    nonce: Option[auth.Secret],
+    max_age: Option[i64],
+    acr_values: List[List[u8]],
+    access_token: Option[auth.Secret],
+    subject: Option[List[u8]],
+    trusted_audiences: List[List[u8]],
+    max_token_age: i64,
+    leeway: i64,
+    max_size: usize,
+}
+
+/// RS256 only, no nonce, no further requirements, no leeway.
+pub fn id_token_check() -> IdTokenCheck { IdTokenCheck(List[jwt.RS256], None, None, List.new(), None, None, List.new(), 0, 0, 16384) }
+
+/// The result of a completed login: the tokens of the token response and the validated
+/// claims of its ID token.
+pub type Session = { tokens: oauth.Tokens, id: jwt.Claims }
+
+/// A provider: its metadata and its cached keys. Keep one per issuer for the life of the
+/// program and pass it `inout`; with several tasks, keep it in a `Mutex`.
+pub type Provider = { metadata: Metadata, opt: Options, keys: jwt.KeySet, fetched_at: i64, have_keys: bool, last_attempt: i64, tried: bool, fetches: u64 }
+
+/// A provider with no keys fetched yet.
+pub fn provider(m: Metadata, opt: Options) -> Provider { Provider(m, opt, jwt.keyset(), 0, false, 0, false, 0) }
+
+fn left_half_hash(a: jwt.Alg, token: List[u8]) -> List[u8] {
+    let h = match crypto.digest(jwt.alg_hash(a), token) {
+        Ok(x) => x
+        Err(_) => List.new()
+    }
+    auth.b64url(bytes.slice(h, 0, h.len() / 2))
+}
+
+fn contains(xs: List[List[u8]], x: List[u8]) -> bool {
+    for y in xs {
+        if bytes.eq(y, x) { return true }
+    }
+    false
+}
+
+impl Provider {
+    /// An `oauth.Client` for this provider: the endpoints and the issuer from the metadata, a
+    /// public client until `with_secret`, no scopes until `with_scopes`.
+    fn client(self, client_id: str, redirect_uri: str) -> oauth.Client {
+        let m = self.metadata
+        oauth.Client(lit(client_id), None, oauth.Public, m.authorization_endpoint, m.token_endpoint, lit(redirect_uri), List.new(), Some(m.issuer), m.iss_parameter, self.opt.allow_http_loopback)
+    }
+
+    fn fetch_keys(inout self, fetch: oauth.Fetch, now: i64) -> Result[(), Error] {
+        self.last_attempt = now
+        self.tried = true
+        self.fetches += 1
+        let body = match get_json(fetch, self.metadata.jwks_uri, self.opt.max_document) {
+            Ok(b) => b
+            Err(e) => { return Err(Keys(e)) }
+        }
+        // symmetric keys are never taken from a provider's set
+        match jwt.parse_jwks(body, jwt.jwk_options()) {
+            Ok(ks) => {
+                self.keys = ks
+                self.fetched_at = now
+                self.have_keys = true
+                Ok(())
+            }
+            Err(e) => Err(Keys(e))
+        }
+    }
+
+    /// The provider's keys for a token that names `kid` ("" for none), at the time `now`
+    /// (seconds since the epoch): the cached set while it is fresh and holds the `kid`,
+    /// fetched again when it is older than `jwks_ttl`, or when the `kid` is unknown and the
+    /// last fetch is at least `jwks_min_refetch` seconds ago.
+    fn keys_for(inout self, fetch: oauth.Fetch, kid: List[u8], now: i64) -> Result[jwt.KeySet, Error] {
+        let stale = !self.have_keys || now - self.fetched_at >= self.opt.jwks_ttl || now < self.fetched_at
+        if stale {
+            // a failed fetch is not repeated before jwks_min_refetch seconds either
+            if self.tried && !self.have_keys && now >= self.last_attempt && now - self.last_attempt < self.opt.jwks_min_refetch {
+                return Err(Keys(String.from("the last fetch failed; not trying again yet")))
+            }
+            match self.fetch_keys(fetch, now) {
+                Ok(_) => {}
+                Err(e) => {
+                    // the old set is past its time: it is not used
+                    self.have_keys = false
+                    self.keys = jwt.keyset()
+                    return Err(e)
+                }
+            }
+        } else if kid.len() > 0 && !self.keys.has_kid(kid) {
+            if now - self.last_attempt >= self.opt.jwks_min_refetch {
+                // a failed refetch keeps the cached set: it is still within its time
+                match self.fetch_keys(fetch, now) {
+                    Ok(_) => {}
+                    Err(_) => {}
+                }
+            }
+        }
+        Ok(self.keys)
+    }
+
+    /// How many times the JWK Set was requested (for tests and metrics).
+    fn key_fetches(self) -> u64 { self.fetches }
+
+    /// Validates an ID token for the client `c` at the time `now`, by the steps of OpenID
+    /// Connect Core section 3.1.3.7 (numbers as there):
+    /// - 1: an encrypted token (five parts) is refused; this module does not decrypt.
+    /// - 2: `iss` must be exactly the discovered issuer.
+    /// - 3: `aud` must contain the client id; any other audience must be in
+    ///   `check.trusted_audiences`.
+    /// - 4, 5: with more than one audience `azp` must be present; an `azp` must be the client id.
+    /// - 6: the signature is always verified, also for a token that came straight from the
+    ///   token endpoint, with a key of the provider's JWK Set chosen by `kid`.
+    /// - 7: `alg` must be in `check.algs` (default RS256).
+    /// - 8: for HS256/384/512 the key is the client secret; refused for a public client.
+    /// - 9: `exp` must be in the future.
+    /// - 10: `iat` must be present and not in the future; `check.max_token_age` bounds its age.
+    /// - 11: `nonce` must equal `check.nonce` when that is set (compared in constant time).
+    /// - 12: `acr` must be one of `check.acr_values` when that is not empty.
+    /// - 13: `auth_time` must be present and recent enough when `check.max_age` is set.
+    /// Also: `sub` must be a non-empty string (Core section 2), equal to `check.subject` when
+    /// set, and `at_hash`, when present and an access token is given, must be the left half of
+    /// the hash of the access token (section 3.1.3.8).
+    fn validate_id_token(inout self, fetch: oauth.Fetch, c: oauth.Client, token: List[u8], check: IdTokenCheck, now: i64) -> Result[jwt.Claims, Error] {
+        // steps 1, 7: the header, unverified, only to choose the key
+        let seen = match jwt.peek(token, check.max_size) {
+            Ok(u) => u
+            Err(e) => { return Err(Token(e)) }
+        }
+        let alg = match seen.alg {
+            Some(a) => a
+            None => { return Err(Token(jwt.UnsupportedAlg)) }
+        }
+        if !check.algs.contains(alg) { return Err(Token(jwt.DisallowedAlg)) }
+        // step 8: HMAC with the client secret; step 6: otherwise the provider's keys
+        let keys = if jwt.is_symmetric(alg) {
+            match c.client_secret {
+                Some(s) => jwt.single(jwt.Hmac(s))
+                None => { return Err(IdToken("an HMAC-signed ID token for a client without a secret")) }
+            }
+        } else {
+            self.keys_for(fetch, seen.kid, now)?
+        }
+        let mut v = jwt.validation(check.algs)
+        v.issuer = Some(self.metadata.issuer)      // step 2
+        v.audience = Some(c.client_id)             // step 3
+        v.leeway = check.leeway
+        v.require_exp = true                       // step 9
+        v.max_age = check.max_token_age            // step 10
+        v.max_size = check.max_size
+        let claims = match jwt.verify_at(token, keys, v, now) {
+            Ok(x) => x
+            Err(e) => { return Err(Token(e)) }
+        }
+        // step 3: no audience the client does not trust
+        let auds = claims.audiences()
+        for a in auds {
+            if !bytes.eq(a, c.client_id) && !contains(check.trusted_audiences, a) { return Err(IdToken("an audience the client does not trust")) }
+        }
+        // steps 4 and 5
+        match claims.str("azp") {
+            Some(azp) => { if !bytes.eq(azp, c.client_id) { return Err(IdToken("azp is not this client")) } }
+            None => {
+                if claims.has("azp") { return Err(IdToken("azp is not a string")) }
+                if auds.len() > 1 { return Err(IdToken("several audiences and no azp")) }
+            }
+        }
+        // step 10: iat is a REQUIRED claim of an ID token (Core section 2)
+        if claims.time("iat").is_none() { return Err(IdToken("no iat")) }
+        // Core section 2: sub is REQUIRED
+        let sub = match claims.subject() {
+            Some(s) => s
+            None => { return Err(IdToken("no sub")) }
+        }
+        if sub.len() == 0 { return Err(IdToken("an empty sub")) }
+        match check.subject {
+            Some(want) => { if !bytes.eq(sub, want) { return Err(IdToken("sub is not the expected user")) } }
+            None => {}
+        }
+        // step 11
+        match check.nonce {
+            Some(want) => {
+                match claims.str("nonce") {
+                    Some(got) => { if !auth.ct_eq(got, want.expose()) { return Err(IdToken("nonce is not the one of the request")) } }
+                    None => { return Err(IdToken("no nonce")) }
+                }
+            }
+            None => {}
+        }
+        // step 12
+        if check.acr_values.len() > 0 {
+            match claims.str("acr") {
+                Some(acr) => { if !contains(check.acr_values, acr) { return Err(IdToken("acr is not one of the accepted values")) } }
+                None => { return Err(IdToken("no acr")) }
+            }
+        }
+        // step 13
+        match check.max_age {
+            Some(max) => {
+                let leeway: i64 = if check.leeway < 0 { 0 } else if check.leeway > 300 { 300 } else { check.leeway }
+                match claims.time("auth_time") {
+                    Some(t) => {
+                        if max < 0 || now - t > max + leeway { return Err(IdToken("the user authenticated too long ago")) }
+                    }
+                    None => { return Err(IdToken("no auth_time")) }
+                }
+            }
+            None => {}
+        }
+        // section 3.1.3.8: at_hash
+        match check.access_token {
+            Some(at) => {
+                match claims.str("at_hash") {
+                    Some(got) => { if !auth.ct_eq(got, left_half_hash(claims.alg, at.expose())) { return Err(IdToken("at_hash does not match the access token")) } }
+                    None => { if claims.has("at_hash") { return Err(IdToken("at_hash is not a string")) } }
+                }
+            }
+            None => {}
+        }
+        Ok(claims)
+    }
+
+    /// The callback of a login, start to end: `oauth.parse_callback`, `oauth.exchange`, then
+    /// `validate_id_token` with the nonce of `pending` and the access token of the response
+    /// (`check.nonce` and `check.access_token` are replaced by those). A token response
+    /// without `id_token` is an error. Drop `pending` from the session before calling this: a
+    /// code and a nonce are for one use.
+    fn complete(inout self, fetch: oauth.Fetch, c: oauth.Client, pending: oauth.Pending, query: List[u8], check: IdTokenCheck, now: i64) -> Result[Session, Error] {
+        let code = match oauth.parse_callback(c, pending, query) {
+            Ok(x) => x
+            Err(e) => { return Err(Flow(e)) }
+        }
+        let tokens = match oauth.exchange(c, fetch, code, pending) {
+            Ok(x) => x
+            Err(e) => { return Err(Flow(e)) }
+        }
+        let raw = match tokens.id_token {
+            Some(t) => t
+            None => { return Err(IdToken("the token response has no id_token")) }
+        }
+        let mut ck = check.copy()
+        // Core section 3.1.2.1 and 3.1.3.7 step 11: the nonce sent must come back
+        ck.nonce = match pending.nonce {
+            Some(n) => Some(n)
+            None => { return Err(IdToken("the request carried no nonce (the scope lacked openid)")) }
+        }
+        ck.access_token = Some(tokens.access_token)
+        let id = self.validate_id_token(fetch, c, raw.expose(), ck, now)?
+        Ok(Session(tokens, id))
+    }
+}
+
+/// The `at_hash` of an access token under the algorithm `a` (Core section 3.1.3.8): for a
+/// provider written with this library, and the tests.
+pub fn at_hash(a: jwt.Alg, access_token: List[u8]) -> List[u8] { left_half_hash(a, access_token) }

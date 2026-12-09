@@ -693,6 +693,41 @@ pub fn verify_jws(token: List[u8], keys: KeySet, algs: List[Alg], max_size: usiz
     Ok(Jws(header, payload, a, kid))
 }
 
+/// The `kid` and `alg` that a token's header names, read WITHOUT verifying anything: for
+/// choosing which key set to load before `verify`. Nothing in the result is trusted; `alg`
+/// is None for an algorithm this module does not implement. The token passes the same size
+/// and shape checks as in `verify_jws`.
+pub type Unverified = { alg: Option[Alg], kid: List[u8] }
+
+pub fn peek(token: List[u8], max_size: usize) -> Result[Unverified, Error] {
+    if token.len() > max_size { return Err(TooLarge) }
+    let parts = bytes.split(token, 46)
+    if parts.len() != 3 { return Err(Malformed("not three parts separated by dots")) }
+    let hb = match auth.b64url_decode(parts[0]) {
+        Some(x) => x
+        None => { return Err(Malformed("the header is not base64url")) }
+    }
+    let header = match json.parse_with(hb, header_limits()) {
+        Ok(d) => d
+        Err(_) => { return Err(Malformed("the header is not valid JSON or repeats a member name")) }
+    }
+    if json.kind(header, header.root) != json.OBJECT { return Err(Malformed("the header is not an object")) }
+    let a = match jstr(header, header.root, "alg") {
+        Some(n) => alg_of(n)
+        None => None
+    }
+    let kid = match json.field(header, header.root, "kid") {
+        Some(n) => {
+            match json.as_str(header, n) {
+                Some(s) => s
+                None => { return Err(Malformed("kid is not a string")) }
+            }
+        }
+        None => List.new()
+    }
+    Ok(Unverified(a, kid))
+}
+
 // ---- JWT validation
 
 /// What a token must satisfy.

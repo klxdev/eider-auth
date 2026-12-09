@@ -1,0 +1,75 @@
+// auth/httpfetch against eider-http's server on the loopback (plain HTTP, an ephemeral port):
+// what the fetcher sends and returns, that it does not follow redirects, and what a failed
+// connection looks like. https is the client's business and is tested in eider-http.
+
+import std.bytes
+import std.net
+import std.task
+import http
+import http.router
+import http.server
+import http.pool
+import auth
+import auth.oauth
+import auth.httpfetch
+
+fn lit(s: str) -> List[u8] { s.bytes() }
+
+fn txt(b: List[u8]) -> String {
+    match String.from_bytes(b) {
+        Ok(s) => s
+        Err(_) => String.from("<not text>")
+    }
+}
+
+fn app() -> http.Handler {
+    let mut r = router.new()
+    r.get("/doc", |q: http.Request| -> http.Response { http.json_response(200, lit(r#"{"ok":true}"#)) })
+    r.post("/token", |q: http.Request| -> http.Response {
+        // echoes what arrived, so the test sees the headers and the body the fetcher sent
+        let mut out = lit("authorization=")
+        bytes.append(inout out, q.header("authorization").unwrap_or(lit("<none>")))
+        bytes.append(inout out, lit("\ncontent-type="))
+        bytes.append(inout out, q.header("content-type").unwrap_or(lit("<none>")))
+        bytes.append(inout out, lit("\naccept="))
+        bytes.append(inout out, q.header("accept").unwrap_or(lit("<none>")))
+        bytes.append(inout out, lit("\nbody="))
+        bytes.append(inout out, q.body)
+        http.respond(400, "application/json", out)
+    })
+    r.post("/moved", |q: http.Request| -> http.Response {
+        let mut x = http.text(307, "elsewhere")
+        x.headers.push(http.Header(lit("Location"), lit("/token")))
+        x
+    })
+    router.handler(r)
+}
+
+fn show(label: str, r: Result[oauth.Response, String]) uses io {
+    match r {
+        Ok(x) => print("{label}: status {x.status}, type {txt(x.content_type)}\n{txt(x.body)}")
+        Err(e) => print("{label}: Err")
+    }
+}
+
+fn main() uses io, net, clock, threads {
+    let mut cfg = server.config()
+    cfg.log = None
+    let srv = server.listen(net.ipv4(127, 0, 0, 1, 0), cfg).unwrap()
+    let h = app()
+    let tok = task.root()
+    let t = tok
+    let th = spawn(|| -> server.Stats { srv.serve(h, t).unwrap() })
+    let base = "http://127.0.0.1:{srv.port()}"
+    let fetch = httpfetch.fetcher(pool.new())
+
+    show("GET", fetch(oauth.Request("GET", "{base}/doc".bytes(), None, "", List.new())))
+    let basic = Some(auth.secret_str("Basic Y2xpZW50OnNlY3JldA"))
+    show("POST", fetch(oauth.Request("POST", "{base}/token".bytes(), basic, "application/x-www-form-urlencoded", lit("grant_type=authorization_code&code=abc"))))
+    show("POST to a URL that redirects", fetch(oauth.Request("POST", "{base}/moved".bytes(), basic, "application/x-www-form-urlencoded", lit("code=abc"))))
+    show("https without trust configured", fetch(oauth.Request("GET", lit("https://127.0.0.1:1/doc"), None, "", List.new())))
+
+    tok.cancel()
+    let stats = th.join()
+    show("after the server stopped", fetch(oauth.Request("GET", "{base}/doc".bytes(), None, "", List.new())))
+}

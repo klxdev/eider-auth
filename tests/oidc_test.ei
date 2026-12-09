@@ -1,0 +1,759 @@
+// auth/oauth and auth/oidc against a provider that is a function in this process (no
+// network): discovery, the authorization request and callback, PKCE, the code and refresh
+// grants, the JWK Set cache, and ID token validation with a provider that misbehaves in
+// one way per case.
+
+import std.bytes
+import std.encoding
+import crypto
+import json
+import auth
+import auth.jwt
+import auth.oauth
+import auth.oidc
+import auth.tests.vectors
+
+fn lit(s: str) -> List[u8] { s.bytes() }
+
+fn txt(b: List[u8]) -> String {
+    match String.from_bytes(b) {
+        Ok(s) => s
+        Err(_) => String.from("<not text>")
+    }
+}
+
+const NOW: i64 = 1800000000
+const ISSUER: str = "https://idp.example"
+const CLIENT: str = "client-1"
+const SECRET: str = "client-secret-of-at-least-32-bytes!!"
+const REDIRECT: str = "https://app.example/callback"
+
+// ---- the provider
+
+/// A code the provider handed out, with what it is bound to.
+type Grant = { code: List[u8], client_id: List[u8], redirect_uri: List[u8], challenge: List[u8], method: List[u8], nonce: List[u8], used: bool }
+
+/// The provider's state. `mode` makes it misbehave in one way.
+type Idp = { mode: str, kid: str, grants: List[Grant], refresh: List[List[u8]], serial: i64, jwks_hits: i64, token_hits: i64, last_form: List[oauth.Param], last_basic: bool }
+
+fn rsa_key() -> jwt.SigningKey { jwt.SignRsa(crypto.rsa_private_from_der(auth.b64url_decode(lit(vectors.OSSL_RSA_PKCS8)).unwrap()).unwrap()) }
+fn ec_key() -> jwt.SigningKey { jwt.SignEc(crypto.ec_secret(crypto.P256, auth.b64url_decode(lit(vectors.OSSL_P256_D)).unwrap()).unwrap()) }
+fn ed_key() -> jwt.SigningKey { jwt.SignEd25519(crypto.ed25519_seed(auth.b64url_decode(lit(vectors.OSSL_ED25519_SEED)).unwrap()).unwrap()) }
+
+fn idp_keys(kid: str) -> jwt.KeySet {
+    jwt.keyset().add(kid, jwt.verifying_key(rsa_key()).unwrap()).add("ec", jwt.verifying_key(ec_key()).unwrap())
+}
+
+fn form_value(ps: List[oauth.Param], name: str) -> List[u8] {
+    for p in ps {
+        if bytes.eq(p.name, lit(name)) { return p.value }
+    }
+    List.new()
+}
+
+fn json_response(status: i32, body: List[u8]) -> oauth.Response { oauth.Response(status, lit("application/json;charset=UTF-8"), body) }
+
+fn error_response(status: i32, code: str, description: str) -> oauth.Response {
+    let mut w = json.writer()
+    w.begin_object()
+    w.key(lit("error"))
+    w.string(lit(code))
+    w.key(lit("error_description"))
+    w.string(lit(description))
+    w.end_object()
+    json_response(status, w.out)
+}
+
+fn discovery_doc(mode: str) -> List[u8] {
+    let mut w = json.writer()
+    w.begin_object()
+    w.key(lit("issuer"))
+    w.string(lit(if mode == "discovery-other-issuer" { "https://attacker.example" } else { ISSUER }))
+    w.key(lit("authorization_endpoint"))
+    w.string(lit("https://idp.example/authorize"))
+    w.key(lit("token_endpoint"))
+    w.string(lit(if mode == "discovery-http-token" { "http://idp.example/token" } else { "https://idp.example/token" }))
+    if mode != "discovery-no-jwks" {
+        w.key(lit("jwks_uri"))
+        w.string(lit("https://idp.example/keys"))
+    }
+    w.key(lit("userinfo_endpoint"))
+    w.string(lit("https://idp.example/userinfo"))
+    w.key(lit("id_token_signing_alg_values_supported"))
+    w.begin_array()
+    for a in ["RS256", "ES256", "ES512", "none"] { w.string(lit(a)) }
+    w.end_array()
+    w.key(lit("code_challenge_methods_supported"))
+    w.begin_array()
+    w.string(lit("S256"))
+    w.end_array()
+    w.key(lit("authorization_response_iss_parameter_supported"))
+    w.bool(true)
+    w.end_object()
+    w.out
+}
+
+// The ID token the provider issues for `g`, shaped by `mode`.
+fn id_token(mode: str, kid: str, g: Grant, access_token: List[u8]) -> List[u8] uses io {
+    let mut c = jwt.claims()
+    c = c.str("iss", lit(if mode == "id-other-issuer" { "https://attacker.example" } else { ISSUER }))
+    if mode != "id-no-sub" { c = c.str("sub", lit(if mode == "id-other-sub" { "mallory" } else { "alice" })) }
+    if mode == "id-other-aud" {
+        c = c.str("aud", lit("client-2"))
+    } else if mode == "id-two-auds" {
+        c = c.strs("aud", List[g.client_id, lit("client-2")])
+    } else if mode == "id-two-auds-azp" {
+        c = c.strs("aud", List[g.client_id, lit("client-2")]).str("azp", g.client_id)
+    } else {
+        c = c.str("aud", g.client_id)
+    }
+    if mode == "id-other-azp" { c = c.str("azp", lit("client-2")) }
+    c = c.int("exp", if mode == "id-expired" { NOW - 1 } else { NOW + 300 })
+    if mode != "id-no-iat" { c = c.int("iat", if mode == "id-iat-future" { NOW + 120 } else { NOW }) }
+    if mode == "id-other-nonce" {
+        c = c.str("nonce", lit("another-nonce"))
+    } else if mode != "id-no-nonce" && g.nonce.len() > 0 {
+        c = c.str("nonce", g.nonce)
+    }
+    if mode == "id-auth-time-old" { c = c.int("auth_time", NOW - 4000) }
+    if mode == "id-auth-time-recent" { c = c.int("auth_time", NOW - 30) }
+    if mode == "id-acr" { c = c.str("acr", lit("urn:example:silver")) }
+    if mode == "id-bad-at-hash" {
+        c = c.str("at_hash", lit("AAAAAAAAAAAAAAAAAAAAAA"))
+    } else if mode != "id-no-at-hash" {
+        c = c.str("at_hash", oidc.at_hash(if mode == "id-es256" { jwt.ES256 } else if mode == "id-hs256" { jwt.HS256 } else { jwt.RS256 }, access_token))
+    }
+    let payload = c.json()
+    if mode == "id-alg-none" {
+        let mut t = auth.b64url(lit(r#"{"alg":"none","typ":"JWT"}"#))
+        t.push(46)
+        bytes.append(inout t, auth.b64url(payload))
+        t.push(46)
+        return t
+    }
+    if mode == "id-hs256-public-key" {
+        // algorithm confusion: an HMAC keyed with the provider's published key set
+        return forge_hs256(kid, payload, jwt.jwks_json(idp_keys(kid)))
+    }
+    if mode == "id-hs256" { return jwt.sign(jwt.HS256, jwt.SignHmac(auth.secret_str(SECRET)), List.new(), payload).unwrap() }
+    if mode == "id-es256" { return jwt.sign(jwt.ES256, ec_key(), lit("ec"), payload).unwrap() }
+    if mode == "id-eddsa-unpublished-key" { return jwt.sign(jwt.EdDSA, ed_key(), lit(kid), payload).unwrap() }
+    if mode == "id-unknown-kid" { return jwt.sign(jwt.RS256, rsa_key(), lit("no-such-key"), payload).unwrap() }
+    if mode == "id-other-key" {
+        // the right kid, signed by somebody else's key
+        return jwt.sign(jwt.ES256, ec_key(), lit(kid), payload).unwrap()
+    }
+    let t = jwt.sign(jwt.RS256, rsa_key(), lit(kid), payload).unwrap()
+    if mode == "id-tampered" {
+        // the payload is replaced after signing
+        let parts = bytes.split(t, 46)
+        let mut evil = parts[0].copy()
+        evil.push(46)
+        bytes.append(inout evil, auth.b64url(jwt.claims().str("iss", lit(ISSUER)).str("sub", lit("admin")).str("aud", g.client_id).int("exp", NOW + 300).int("iat", NOW).json()))
+        evil.push(46)
+        bytes.append(inout evil, parts[2])
+        return evil
+    }
+    t
+}
+
+fn forge_hs256(kid: str, payload: List[u8], key: List[u8]) -> List[u8] {
+    let mut input = auth.b64url("{{\"alg\":\"HS256\",\"kid\":\"{kid}\"}}".bytes())
+    input.push(46)
+    bytes.append(inout input, auth.b64url(payload))
+    let tag = crypto.hmac(crypto.hmac_key(crypto.Sha256, key), input).unwrap().bytes
+    input.push(46)
+    bytes.append(inout input, auth.b64url(tag))
+    input
+}
+
+fn token_body(mode: str, access: List[u8], refresh: List[u8], id: List[u8]) -> List[u8] {
+    if mode == "token-repeated-member" {
+        return lit(r#"{"access_token":"a","token_type":"Bearer","access_token":"b"}"#)
+    }
+    let mut w = json.writer()
+    w.begin_object()
+    if mode != "token-no-access-token" {
+        w.key(lit("access_token"))
+        w.string(access)
+    }
+    if mode != "token-no-type" {
+        w.key(lit("token_type"))
+        w.string(lit(if mode == "token-type-mac" { "mac" } else if mode == "token-type-lower" { "bearer" } else { "Bearer" }))
+    }
+    w.key(lit("expires_in"))
+    if mode == "token-expires-string" { w.string(lit("3600")) } else if mode == "token-expires-negative" { w.int(-5) } else { w.int(3600) }
+    if refresh.len() > 0 {
+        w.key(lit("refresh_token"))
+        w.string(refresh)
+    }
+    w.key(lit("scope"))
+    w.string(lit("openid email"))
+    if id.len() > 0 && mode != "token-no-id-token" {
+        w.key(lit("id_token"))
+        w.string(id)
+    }
+    w.end_object()
+    w.out
+}
+
+// The token endpoint (RFC 6749 sections 4.1.3 and 6, RFC 7636 section 4.6).
+fn token_endpoint(st: Ref[Idp], req: oauth.Request) -> oauth.Response uses io {
+    let mut s = st.get()
+    s.token_hits += 1
+    let mode = s.mode
+    if mode == "token-500" {
+        st.set(s)
+        return oauth.Response(500, lit("text/html"), lit("<h1>Internal Server Error</h1>"))
+    }
+    if mode == "token-html-200" {
+        st.set(s)
+        return oauth.Response(200, lit("text/html"), lit("<html>please log in</html>"))
+    }
+    let form = oauth.parse_form(req.body).unwrap()
+    s.last_form = form
+    // client authentication: Basic, or client_secret in the body, or none for the public client
+    let mut client_id = form_value(form, "client_id")
+    let mut authenticated = false
+    s.last_basic = false
+    match req.authorization {
+        Some(h) => {
+            let v = h.expose()
+            let pair = encoding.unbase64(bytes.slice(v, 6, v.len())).unwrap()
+            let colon = bytes.find_byte(pair, 58, 0).unwrap()
+            client_id = bytes.slice(pair, 0, colon)
+            // the secret is form-encoded inside Basic (RFC 6749 section 2.3.1)
+            authenticated = bytes.eq(bytes.slice(pair, colon + 1, pair.len()), oauth.form_encode(lit(SECRET)))
+            s.last_basic = true
+        }
+        None => { authenticated = bytes.eq(form_value(form, "client_secret"), lit(SECRET)) }
+    }
+    let confidential = bytes.eq(client_id, lit(CLIENT))
+    if confidential && !authenticated {
+        st.set(s)
+        return error_response(401, "invalid_client", "client authentication failed")
+    }
+    s.serial += 1
+    let access = "at-{s.serial}".bytes()
+    let new_refresh = "rt-{s.serial}".bytes()
+    let grant_type = form_value(form, "grant_type")
+    if bytes.eq(grant_type, lit("refresh_token")) {
+        let rt = form_value(form, "refresh_token")
+        if !s.refresh.contains(rt) {
+            st.set(s)
+            return error_response(400, "invalid_grant", "unknown refresh token\r\nSet-Cookie: x=1")
+        }
+        // rotation: the old refresh token stops working
+        let mut kept: List[List[u8]] = List.new()
+        for r in s.refresh {
+            if !bytes.eq(r, rt) { kept.push(r) }
+        }
+        kept.push(new_refresh)
+        s.refresh = kept
+        st.set(s)
+        return json_response(200, token_body(mode, access, if mode == "refresh-no-new-token" { List.new() } else { new_refresh }, List.new()))
+    }
+    if !bytes.eq(grant_type, lit("authorization_code")) {
+        st.set(s)
+        return error_response(400, "unsupported_grant_type", "")
+    }
+    let code = form_value(form, "code")
+    let mut found: Option[Grant] = None
+    let mut i: usize = 0
+    while i < s.grants.len() {
+        if bytes.eq(s.grants[i].code, code) && !s.grants[i].used {
+            found = Some(s.grants[i].copy())
+            s.grants[i].used = true
+        }
+        i += 1
+    }
+    let g = match found {
+        Some(x) => x
+        None => {
+            st.set(s)
+            return error_response(400, "invalid_grant", "unknown or used code")
+        }
+    }
+    if !bytes.eq(g.client_id, client_id) || !bytes.eq(g.redirect_uri, form_value(form, "redirect_uri")) {
+        st.set(s)
+        return error_response(400, "invalid_grant", "the code was issued to another client or redirect URI")
+    }
+    // RFC 7636 section 4.6: BASE64URL(SHA256(code_verifier)) must equal the challenge
+    let verifier = form_value(form, "code_verifier")
+    if !bytes.eq(g.method, lit("S256")) || !bytes.eq(auth.b64url(crypto.sha256(verifier)), g.challenge) {
+        st.set(s)
+        return error_response(400, "invalid_grant", "PKCE verification failed")
+    }
+    s.refresh.push(new_refresh)
+    let kid = s.kid
+    st.set(s)
+    json_response(200, token_body(mode, access, new_refresh, id_token(mode, kid, g, access)))
+}
+
+fn serve(st: Ref[Idp], req: oauth.Request) -> Result[oauth.Response, String] uses io {
+    let mode = st.read(|s| s.mode)
+    if mode == "down" { return Err(String.from("connect: connection refused")) }
+    let url = req.url
+    if bytes.eq(url, lit("https://idp.example/.well-known/openid-configuration")) {
+        if mode == "discovery-404" { return Ok(oauth.Response(404, lit("text/plain"), lit("not found"))) }
+        return Ok(json_response(200, discovery_doc(mode)))
+    }
+    if bytes.eq(url, lit("https://idp.example/keys")) {
+        let mut s = st.get()
+        s.jwks_hits += 1
+        let kid = s.kid
+        st.set(s)
+        if mode == "keys-down" { return Err(String.from("read: timed out")) }
+        if mode == "keys-garbage" { return Ok(json_response(200, lit(r#"{"keys":7}"#))) }
+        return Ok(json_response(200, jwt.jwks_json(idp_keys(kid))))
+    }
+    if bytes.eq(url, lit("https://idp.example/token")) { return Ok(token_endpoint(st, req)) }
+    Ok(oauth.Response(404, lit("text/plain"), lit("not found")))
+}
+
+fn new_idp() -> Ref[Idp] { Ref.new(Idp("", "rsa-2026", List.new(), List.new(), 0, 0, 0, List.new(), false)) }
+
+fn fetcher(st: Ref[Idp]) -> oauth.Fetch uses io {
+    |req: oauth.Request| -> Result[oauth.Response, String] { serve(st, req) }
+}
+
+fn set_mode(st: Ref[Idp], mode: str) {
+    let mut s = st.get()
+    s.mode = mode
+    st.set(s)
+}
+
+// The authorization endpoint and the user's browser in one: reads the authorization request
+// URL as the provider would, records a code, and gives the callback's query string.
+fn authorize(st: Ref[Idp], url: List[u8]) -> List[u8] {
+    let q = bytes.find_byte(url, 63, 0).unwrap()
+    let ps = oauth.parse_form(bytes.slice(url, q + 1, url.len())).unwrap()
+    let mut s = st.get()
+    s.serial += 1
+    let code = "code-{s.serial}".bytes()
+    s.grants.push(Grant(code, form_value(ps, "client_id"), form_value(ps, "redirect_uri"), form_value(ps, "code_challenge"), form_value(ps, "code_challenge_method"), form_value(ps, "nonce"), false))
+    st.set(s)
+    let mut out = lit("code=")
+    bytes.append(inout out, code)
+    bytes.append(inout out, lit("&state="))
+    bytes.append(inout out, oauth.form_encode(form_value(ps, "state")))
+    bytes.append(inout out, lit("&iss="))
+    bytes.append(inout out, oauth.form_encode(lit(ISSUER)))
+    out
+}
+
+// ---- the client side
+
+fn setup(st: Ref[Idp]) -> (oidc.Provider, oauth.Client) uses io {
+    let meta = oidc.discover(fetcher(st), lit(ISSUER), oidc.options()).unwrap()
+    let p = oidc.provider(meta, oidc.options())
+    let c = p.client(CLIENT, REDIRECT).with_secret(auth.secret_str(SECRET), oauth.Basic).with_scopes(List["openid", "email"])
+    (p, c)
+}
+
+fn show_session(label: str, r: Result[oidc.Session, oidc.Error]) uses io {
+    match r {
+        Ok(s) => print("{label}: ok sub={txt(s.id.subject().unwrap())} alg={jwt.alg_name(s.id.alg)} expires_in={s.tokens.expires_in}")
+        Err(e) => print("{label}: {oidc.error_text(e)}")
+    }
+}
+
+fn show_tokens(label: str, r: Result[oauth.Tokens, oauth.Error]) uses io {
+    match r {
+        Ok(t) => print("{label}: ok type={txt(t.token_type)} expires_in={t.expires_in} refresh={t.refresh_token.is_some()} id_token={t.id_token.is_some()}")
+        Err(e) => print("{label}: {oauth.error_text(e)}")
+    }
+}
+
+// One whole login with the provider in `mode` (set after discovery and the authorization step).
+fn login(label: str, mode: str, check: oidc.IdTokenCheck) uses io {
+    let st = new_idp()
+    let (p0, c) = setup(st)
+    let mut p = p0.copy()
+    let start = oauth.authorization_request(c, List.new()).unwrap()
+    let query = authorize(st, start.url)
+    set_mode(st, mode)
+    show_session(label, p.complete(fetcher(st), c, start.pending, query, check, NOW))
+}
+
+fn discovery() uses io {
+    print("-- discovery")
+    let st = new_idp()
+    let f = fetcher(st)
+    let durl = txt(oidc.discovery_url(lit("https://idp.example/tenant/")))
+    print("the URL: {durl}")
+    match oidc.discover(f, lit(ISSUER), oidc.options()) {
+        Ok(m) => {
+            let algs = m.id_token_algs.map(|a| jwt.alg_name(a))
+            print("ok: token_endpoint={txt(m.token_endpoint)} jwks_uri={txt(m.jwks_uri)} algs={algs} pkce_s256={m.pkce_s256} iss_parameter={m.iss_parameter}")
+        }
+        Err(e) => print(oidc.error_text(e))
+    }
+    for (label, mode, issuer) in [
+        ("the document names another issuer", "discovery-other-issuer", ISSUER),
+        ("an http token endpoint", "discovery-http-token", ISSUER),
+        ("no jwks_uri", "discovery-no-jwks", ISSUER),
+        ("status 404", "discovery-404", ISSUER),
+        ("the provider is down", "down", ISSUER),
+        ("an http issuer", "", "http://idp.example"),
+        ("an issuer with a query", "", "https://idp.example?tenant=1"),
+        ("an issuer with a fragment", "", "https://idp.example#x"),
+        ("an issuer with user information", "", "https://idp.example@attacker.example"),
+        ("the issuer with a trailing slash", "", "https://idp.example/"),
+    ] {
+        set_mode(st, mode)
+        match oidc.discover(f, lit(issuer), oidc.options()) {
+            Ok(_) => print("{label}: ok")
+            Err(e) => print("{label}: {oidc.error_text(e)}")
+        }
+    }
+    let mut dev = oidc.options()
+    dev.allow_http_loopback = true
+    for u in ["http://localhost:8080/token", "http://127.0.0.1/token", "http://[::1]:9000/token", "http://localhost.attacker.example/token", "http://127.0.0.1.attacker.example/", "http://192.168.1.1/", "https://as.example/token#frag", "https://as.example/to ken", "ftp://as.example/", "https://", "HTTPS://AS.EXAMPLE/token"] {
+        print("endpoint_ok({u}): https only {oauth.endpoint_ok(lit(u), false)}, with loopback {oauth.endpoint_ok(lit(u), true)}")
+    }
+}
+
+fn request_and_callback() uses io {
+    print("-- the authorization request")
+    let st = new_idp()
+    let (p, c) = setup(st)
+    let a = oauth.authorization_request(c, List[oauth.param("prompt", "login"), oauth.param("login_hint", "a b&c=d")]).unwrap()
+    let q = bytes.find_byte(a.url, 63, 0).unwrap()
+    print("endpoint: {txt(bytes.slice(a.url, 0, q))}")
+    let ps = oauth.parse_form(bytes.slice(a.url, q + 1, a.url.len())).unwrap()
+    for prm in ps {
+        let name = txt(prm.name)
+        if bytes.eq(prm.name, lit("state")) || bytes.eq(prm.name, lit("nonce")) || bytes.eq(prm.name, lit("code_challenge")) {
+            print("  {name}: {prm.value.len()} characters")
+        } else {
+            print("  {name}: {txt(prm.value)}")
+        }
+    }
+    let verifier = a.pending.code_verifier
+    let ch_ok = bytes.eq(form_value(ps, "code_challenge"), auth.b64url(crypto.sha256(verifier.expose())))
+    print("verifier: {verifier.len()} characters; the challenge is BASE64URL(SHA256(verifier)): {ch_ok}")
+    let st_ok = bytes.eq(form_value(ps, "state"), a.pending.state.expose())
+    print("state in the URL is the pending state: {st_ok}")
+    let b = oauth.authorization_request(c, List.new()).unwrap()
+    print("a second request has another state, nonce and verifier: {a.pending.state != b.pending.state && a.pending.nonce != b.pending.nonce && a.pending.code_verifier != b.pending.code_verifier}")
+    // RFC 7636 Appendix B
+    let appb = txt(oauth.code_challenge(auth.secret_str("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")))
+    print("RFC 7636 Appendix B challenge: {appb}")
+    let plain = c.with_scopes(List["profile"])
+    let np = oauth.authorization_request(plain, List.new()).unwrap()
+    print("without openid there is no nonce: {np.pending.nonce.is_none()}")
+    let mut with_query = c.copy()
+    with_query.authorization_endpoint = lit("https://idp.example/authorize?tenant=7")
+    let wq = oauth.authorization_request(with_query, List.new()).unwrap()
+    let wq_ok = bytes.starts_with(wq.url, lit("https://idp.example/authorize?tenant=7&response_type=code&"))
+    print("an endpoint with a query keeps it: {wq_ok}")
+    print("pending, printed: {a.pending}")
+    print("client, printed: {c}")
+    for (label, name) in [("response_type", "response_type"), ("code_challenge_method", "code_challenge_method"), ("redirect_uri", "redirect_uri"), ("request_uri", "request_uri"), ("an empty name", "")] {
+        match oauth.authorization_request(c, List[oauth.param(name, "token")]) {
+            Ok(_) => print("extra parameter {label}: accepted")
+            Err(e) => print("extra parameter {label}: {oauth.error_text(e)}")
+        }
+    }
+    let mut bad = c.copy()
+    bad.token_endpoint = lit("http://idp.example/token")
+    show_bad("an http token endpoint", bad)
+    bad = c.copy()
+    bad.authorization_endpoint = lit("https://idp.example/authorize#top")
+    show_bad("an authorization endpoint with a fragment", bad)
+    bad = c.copy()
+    bad.redirect_uri = lit("https://app.example/callback#x")
+    show_bad("a redirect URI with a fragment", bad)
+    bad = c.copy()
+    bad.redirect_uri = lit("/callback")
+    show_bad("a relative redirect URI", bad)
+    bad = c.copy()
+    bad.client_secret = None
+    show_bad("Basic authentication without a secret", bad)
+    bad = c.copy()
+    bad.scopes = List[lit("open id")]
+    show_bad("a scope with a space", bad)
+    bad = c.copy()
+    bad.client_id = List.new()
+    show_bad("an empty client id", bad)
+
+    print("-- the callback")
+    let pend = a.pending
+    // the provider announced the iss parameter, so the client from discovery requires it;
+    // `lax` checks iss only when it is there
+    let mut lax = c.copy()
+    lax.require_iss = false
+    let state = txt(oauth.form_encode(pend.state.expose()))
+    let prefix = txt(bytes.slice(pend.state.expose(), 0, 20))
+    for (label, query) in [
+        ("code and state", "code=abc&state={state}"),
+        ("with the issuer", "code=abc&state={state}&iss=https%3A%2F%2Fidp.example"),
+        ("another issuer", "code=abc&state={state}&iss=https%3A%2F%2Fattacker.example"),
+        ("another state", String.from("code=abc&state=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")),
+        ("a prefix of the state", "code=abc&state={prefix}"),
+        ("no state", String.from("code=abc")),
+        ("an empty state", String.from("code=abc&state=")),
+        ("state twice", "code=abc&state={state}&state={state}"),
+        ("code twice", "code=abc&code=def&state={state}"),
+        ("no code", "state={state}"),
+        ("an empty code", "code=&state={state}"),
+        ("access_denied", "error=access_denied&error_description=The+user+said+no&state={state}"),
+        ("an error with another state", String.from("error=access_denied&state=x")),
+        ("an error with control characters", "error=bad%0d%0aX-Injected%3a+1&error_description=%1b%5b31mred&state={state}"),
+        ("code and error", "code=abc&error=access_denied&state={state}"),
+        ("a broken percent escape", "code=%zz&state={state}"),
+        ("a truncated percent escape", "code=abc%2&state={state}"),
+        ("an implicit-flow response", "access_token=abc&token_type=Bearer&state={state}"),
+    ] {
+        show_code(label, oauth.parse_callback(lax, pend, query.bytes()))
+    }
+    show_code("iss required and absent", oauth.parse_callback(c, pend, "code=abc&state={state}".bytes()))
+    show_code("iss required and present", oauth.parse_callback(c, pend, "code=abc&state={state}&iss=https%3A%2F%2Fidp.example".bytes()))
+    let mut big = "code=abc&state={state}&pad="
+    for i in 0..8200 { big.push_str("a") }
+    show_code("a query of over 8192 bytes", oauth.parse_callback(lax, pend, big.bytes()))
+    print("the provider's metadata asks for iss: {p.metadata.iss_parameter}; the client requires it: {c.require_iss}")
+}
+
+fn show_bad(label: str, c: oauth.Client) uses io {
+    match oauth.authorization_request(c, List.new()) {
+        Ok(_) => print("{label}: accepted")
+        Err(e) => print("{label}: {oauth.error_text(e)}")
+    }
+}
+
+fn show_code(label: str, r: Result[auth.Secret, oauth.Error]) uses io {
+    match r {
+        Ok(c) => print("{label}: ok, a code of {c.len()} bytes, printed as {c}")
+        Err(e) => print("{label}: {oauth.error_text(e)}")
+    }
+}
+
+fn token_endpoint_cases() uses io {
+    print("-- the token endpoint")
+    let st = new_idp()
+    let (p, c) = setup(st)
+    let f = fetcher(st)
+    let a = oauth.authorization_request(c, List.new()).unwrap()
+    let code = oauth.parse_callback(c, a.pending, authorize(st, a.url)).unwrap()
+    let t = oauth.exchange(c, f, code, a.pending)
+    show_tokens("exchange, Basic authentication", t)
+    let form = st.read(|s| s.last_form.map(|prm| txt(prm.name)))
+    print("  the form: {form}; Basic header: {st.read(|s| s.last_basic)}")
+    print("  tokens, printed: {t.unwrap()}")
+    show_tokens("the same code again", oauth.exchange(c, f, code, a.pending))
+
+    let post = c.with_secret(auth.secret_str(SECRET), oauth.Post)
+    let a2 = oauth.authorization_request(post, List.new()).unwrap()
+    let code2 = oauth.parse_callback(post, a2.pending, authorize(st, a2.url)).unwrap()
+    show_tokens("exchange, secret in the body", oauth.exchange(post, f, code2, a2.pending))
+    let form2 = st.read(|s| s.last_form.map(|prm| txt(prm.name)))
+    print("  the form: {form2}; Basic header: {st.read(|s| s.last_basic)}")
+
+    let wrong = c.with_secret(auth.secret_str("not-the-secret"), oauth.Basic)
+    let a3 = oauth.authorization_request(wrong, List.new()).unwrap()
+    let code3 = oauth.parse_callback(wrong, a3.pending, authorize(st, a3.url)).unwrap()
+    show_tokens("a wrong client secret", oauth.exchange(wrong, f, code3, a3.pending))
+
+    // PKCE: a code that was stolen on its way back is useless without the verifier
+    let a4 = oauth.authorization_request(c, List.new()).unwrap()
+    let code4 = oauth.parse_callback(c, a4.pending, authorize(st, a4.url)).unwrap()
+    let thief = oauth.authorization_request(c, List.new()).unwrap()
+    show_tokens("a code with another session's verifier", oauth.exchange(c, f, code4, thief.pending))
+    let a5 = oauth.authorization_request(c, List.new()).unwrap()
+    let code5 = oauth.parse_callback(c, a5.pending, authorize(st, a5.url)).unwrap()
+    let mut moved = a5.pending.copy()
+    moved.redirect_uri = lit("https://app.example/other")
+    show_tokens("another redirect URI in the token request", oauth.exchange(c, f, code5, moved))
+
+    // a public client: no secret anywhere, client_id in the body
+    let public = oauth.client("public-app", "com.example.app:/callback", "https://idp.example/authorize", "https://idp.example/token").with_scopes(List["openid"])
+    let a6 = oauth.authorization_request(public, List.new()).unwrap()
+    let code6 = oauth.parse_callback(public, a6.pending, authorize(st, a6.url)).unwrap()
+    show_tokens("a public client", oauth.exchange(public, f, code6, a6.pending))
+    let form6 = st.read(|s| s.last_form.map(|prm| txt(prm.name)))
+    print("  the form: {form6}; Basic header: {st.read(|s| s.last_basic)}")
+
+    for (label, mode) in [
+        ("status 500 with HTML", "token-500"),
+        ("status 200 with HTML", "token-html-200"),
+        ("a repeated member", "token-repeated-member"),
+        ("no access_token", "token-no-access-token"),
+        ("no token_type", "token-no-type"),
+        ("token_type mac", "token-type-mac"),
+        ("token_type bearer in lower case", "token-type-lower"),
+        ("expires_in as a string", "token-expires-string"),
+        ("expires_in negative", "token-expires-negative"),
+        ("the provider is down", "down"),
+    ] {
+        set_mode(st, "")
+        let ax = oauth.authorization_request(c, List.new()).unwrap()
+        let cx = oauth.parse_callback(c, ax.pending, authorize(st, ax.url)).unwrap()
+        set_mode(st, mode)
+        show_tokens(label, oauth.exchange(c, f, cx, ax.pending))
+    }
+    set_mode(st, "")
+
+    print("-- refresh")
+    let rt = t.unwrap().refresh_token.unwrap()
+    let r1 = oauth.refresh(c, f, rt, List.new())
+    show_tokens("refresh", r1)
+    let form7 = st.read(|s| s.last_form.map(|prm| txt(prm.name)))
+    print("  the form: {form7}")
+    show_tokens("the old refresh token again (it was rotated)", oauth.refresh(c, f, rt, List.new()))
+    let rt2 = r1.unwrap().refresh_token.unwrap()
+    show_tokens("refresh with a narrower scope", oauth.refresh(c, f, rt2, List[lit("email")]))
+    show_tokens("refresh with a bad scope", oauth.refresh(c, f, rt2, List[lit("e mail")]))
+    print("the provider's metadata issuer: {txt(p.metadata.issuer)}")
+}
+
+fn id_tokens() uses io {
+    print("-- ID tokens (OpenID Connect Core 3.1.3.7)")
+    let dflt = oidc.id_token_check()
+    login("a correct login", "", dflt)
+    login("step 2: another issuer", "id-other-issuer", dflt)
+    login("step 3: another audience", "id-other-aud", dflt)
+    login("step 3: a second audience the client does not trust", "id-two-auds-azp", dflt)
+    let mut trusting = oidc.id_token_check()
+    trusting.trusted_audiences = List[lit("client-2")]
+    login("step 4: two trusted audiences, no azp", "id-two-auds", trusting)
+    login("step 4: two trusted audiences, azp is this client", "id-two-auds-azp", trusting)
+    login("step 5: azp is another client", "id-other-azp", dflt)
+    login("step 6: the payload replaced after signing", "id-tampered", dflt)
+    let mut rs_es = oidc.id_token_check()
+    rs_es.algs = List[jwt.RS256, jwt.ES256]
+    login("step 6: the right kid, another key's signature", "id-other-key", rs_es)
+    login("step 6: a kid the provider does not publish", "id-unknown-kid", dflt)
+    login("step 7: alg none", "id-alg-none", dflt)
+    login("step 7: ES256 when only RS256 is accepted", "id-es256", dflt)
+    login("step 7: ES256 when it is accepted", "id-es256", rs_es)
+    let mut with_ed = oidc.id_token_check()
+    with_ed.algs = List[jwt.RS256, jwt.EdDSA]
+    login("step 7: EdDSA by a key that is not published, under the RSA kid", "id-eddsa-unpublished-key", with_ed)
+    login("step 8: HS256 keyed with the published keys, RS256 accepted", "id-hs256-public-key", dflt)
+    let mut hs = oidc.id_token_check()
+    hs.algs = List[jwt.RS256, jwt.HS256]
+    login("step 8: HS256 keyed with the published keys, HS256 accepted", "id-hs256-public-key", hs)
+    login("step 8: HS256 with the client secret, HS256 accepted", "id-hs256", hs)
+    login("step 8: HS256 with the client secret, RS256 only", "id-hs256", dflt)
+    login("step 9: expired", "id-expired", dflt)
+    login("step 10: no iat", "id-no-iat", dflt)
+    login("step 10: iat two minutes in the future", "id-iat-future", dflt)
+    let mut lee = oidc.id_token_check()
+    lee.leeway = 180
+    login("step 10: the same with 180 s of leeway", "id-iat-future", lee)
+    login("step 11: another nonce", "id-other-nonce", dflt)
+    login("step 11: no nonce", "id-no-nonce", dflt)
+    let mut acr = oidc.id_token_check()
+    acr.acr_values = List[lit("urn:example:gold"), lit("urn:example:silver")]
+    login("step 12: acr required, absent", "", acr)
+    login("step 12: acr required, present", "id-acr", acr)
+    acr.acr_values = List[lit("urn:example:gold")]
+    login("step 12: another acr", "id-acr", acr)
+    let mut aged = oidc.id_token_check()
+    aged.max_age = Some(3600)
+    login("step 13: max_age, no auth_time", "", aged)
+    login("step 13: max_age 3600, authenticated 4000 s ago", "id-auth-time-old", aged)
+    login("step 13: max_age 3600, authenticated 30 s ago", "id-auth-time-recent", aged)
+    login("no sub", "id-no-sub", dflt)
+    let mut same_user = oidc.id_token_check()
+    same_user.subject = Some(lit("alice"))
+    login("the expected subject", "", same_user)
+    login("another subject than expected", "id-other-sub", same_user)
+    login("at_hash of another access token", "id-bad-at-hash", dflt)
+    login("no at_hash", "id-no-at-hash", dflt)
+    login("no id_token in the response", "token-no-id-token", dflt)
+    let mut small = oidc.id_token_check()
+    small.max_size = 200
+    login("an ID token over max_size", "", small)
+
+    // a login whose scope lacked openid has no nonce to check: refused by complete
+    let st = new_idp()
+    let (p0, c) = setup(st)
+    let mut p = p0.copy()
+    let plain = c.with_scopes(List["email"])
+    let start = oauth.authorization_request(plain, List.new()).unwrap()
+    show_session("a request without openid", p.complete(fetcher(st), plain, start.pending, authorize(st, start.url), dflt, NOW))
+    // a callback forged for another session never reaches the token endpoint
+    let victim = oauth.authorization_request(c, List.new()).unwrap()
+    let attacker = oauth.authorization_request(c, List.new()).unwrap()
+    let before = st.read(|s| s.token_hits)
+    show_session("the attacker's callback in the victim's session", p.complete(fetcher(st), c, victim.pending, authorize(st, attacker.url), dflt, NOW))
+    print("  token requests made for it: {st.read(|s| s.token_hits) - before}")
+    // a public client cannot accept HMAC-signed ID tokens
+    let public = p.client("public-app", "com.example.app:/callback").with_scopes(List["openid"])
+    let ps = oauth.authorization_request(public, List.new()).unwrap()
+    let pq = authorize(st, ps.url)
+    set_mode(st, "id-hs256")
+    let mut hs2 = oidc.id_token_check()
+    hs2.algs = List[jwt.HS256]
+    show_session("an HMAC-signed ID token for a public client", p.complete(fetcher(st), public, ps.pending, pq, hs2, NOW))
+}
+
+fn one_token(st: Ref[Idp], c: oauth.Client, kid: str) -> List[u8] uses io {
+    let g = Grant(lit("c"), c.client_id, c.redirect_uri, List.new(), lit("S256"), List.new(), false)
+    id_token("id-no-at-hash", kid, g, List.new())
+}
+
+fn show_claims(label: str, r: Result[jwt.Claims, oidc.Error], p: oidc.Provider) uses io {
+    match r {
+        Ok(_) => print("{label}: ok (key set fetched {p.key_fetches()} times)")
+        Err(e) => print("{label}: {oidc.error_text(e)} (key set fetched {p.key_fetches()} times)")
+    }
+}
+
+fn key_cache() uses io {
+    print("-- the JWK Set cache")
+    let st = new_idp()
+    let (p0, c) = setup(st)
+    let mut p = p0.copy()
+    let f = fetcher(st)
+    let ck = oidc.id_token_check()
+    let t = one_token(st, c, "rsa-2026")
+    show_claims("first token", p.validate_id_token(f, c, t, ck, NOW), p)
+    show_claims("second token, one second later", p.validate_id_token(f, c, t, ck, NOW + 1), p)
+    show_claims("59 minutes later", p.validate_id_token(f, c, one_token_at(c, "rsa-2026", NOW + 3540), ck, NOW + 3540), p)
+    show_claims("60 minutes later: the set is fetched again", p.validate_id_token(f, c, one_token_at(c, "rsa-2026", NOW + 3600), ck, NOW + 3600), p)
+    // tokens with invented key ids cause at most one fetch per minute
+    let unknown = jwt.sign(jwt.RS256, rsa_key(), lit("invented-1"), claims_at(c, NOW + 3700)).unwrap()
+    show_claims("an unknown kid, 100 s after the last fetch", p.validate_id_token(f, c, unknown, ck, NOW + 3700), p)
+    for i in 0..5 {
+        let r = p.validate_id_token(f, c, unknown, ck, NOW + 3701 + (i as i64))
+    }
+    print("five more tokens with unknown kids within the minute: key set fetched {p.key_fetches()} times")
+    // rotation: the provider starts signing with a new kid
+    let mut s = st.get()
+    s.kid = "rsa-2027"
+    st.set(s)
+    let rotated = jwt.sign(jwt.RS256, rsa_key(), lit("rsa-2027"), claims_at(c, NOW + 3720)).unwrap()
+    show_claims("a new kid within the minute: not fetched yet", p.validate_id_token(f, c, rotated, ck, NOW + 3720), p)
+    show_claims("the new kid after the minute", p.validate_id_token(f, c, jwt.sign(jwt.RS256, rsa_key(), lit("rsa-2027"), claims_at(c, NOW + 3761)).unwrap(), ck, NOW + 3761), p)
+    show_claims("the old kid is gone from the set", p.validate_id_token(f, c, jwt.sign(jwt.RS256, rsa_key(), lit("rsa-2026"), claims_at(c, NOW + 3830)).unwrap(), ck, NOW + 3830), p)
+    // the provider goes down
+    set_mode(st, "keys-down")
+    show_claims("keys unreachable, the cached set is fresh", p.validate_id_token(f, c, jwt.sign(jwt.RS256, rsa_key(), lit("rsa-2027"), claims_at(c, NOW + 4000)).unwrap(), ck, NOW + 4000), p)
+    show_claims("keys unreachable, the cached set is too old", p.validate_id_token(f, c, jwt.sign(jwt.RS256, rsa_key(), lit("rsa-2027"), claims_at(c, NOW + 9000)).unwrap(), ck, NOW + 9000), p)
+    show_claims("ten seconds later: no new attempt yet", p.validate_id_token(f, c, jwt.sign(jwt.RS256, rsa_key(), lit("rsa-2027"), claims_at(c, NOW + 9010)).unwrap(), ck, NOW + 9010), p)
+    set_mode(st, "keys-garbage")
+    show_claims("a key set that is not one", p.validate_id_token(f, c, jwt.sign(jwt.RS256, rsa_key(), lit("rsa-2027"), claims_at(c, NOW + 9100)).unwrap(), ck, NOW + 9100), p)
+    set_mode(st, "")
+    show_claims("the provider is back", p.validate_id_token(f, c, jwt.sign(jwt.RS256, rsa_key(), lit("rsa-2027"), claims_at(c, NOW + 9200)).unwrap(), ck, NOW + 9200), p)
+    print("requests the provider saw for its keys: {st.read(|s| s.jwks_hits)}")
+}
+
+fn claims_at(c: oauth.Client, now: i64) -> List[u8] {
+    jwt.claims().str("iss", lit(ISSUER)).str("sub", lit("alice")).str("aud", c.client_id).int("exp", now + 300).int("iat", now).json()
+}
+
+fn one_token_at(c: oauth.Client, kid: str, now: i64) -> List[u8] uses io {
+    jwt.sign(jwt.RS256, rsa_key(), lit(kid), claims_at(c, now)).unwrap()
+}
+
+fn main() uses io {
+    discovery()
+    request_and_callback()
+    token_endpoint_cases()
+    id_tokens()
+    key_cache()
+}

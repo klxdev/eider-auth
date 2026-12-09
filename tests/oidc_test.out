@@ -1,0 +1,166 @@
+-- discovery
+the URL: https://idp.example/tenant/.well-known/openid-configuration
+ok: token_endpoint=https://idp.example/token jwks_uri=https://idp.example/keys algs=["RS256", "ES256"] pkce_s256=Some(true) iss_parameter=true
+the document names another issuer: discovery: the document's issuer is not the issuer asked for
+an http token endpoint: discovery: token_endpoint is not an https URL without fragment
+no jwks_uri: discovery: the document has no jwks_uri
+status 404: discovery: status 404
+the provider is down: discovery: connect: connection refused
+an http issuer: discovery: the issuer is not an https URL without query and fragment
+an issuer with a query: discovery: the issuer is not an https URL without query and fragment
+an issuer with a fragment: discovery: the issuer is not an https URL without query and fragment
+an issuer with user information: discovery: the issuer is not an https URL without query and fragment
+the issuer with a trailing slash: discovery: the document's issuer is not the issuer asked for
+endpoint_ok(http://localhost:8080/token): https only false, with loopback true
+endpoint_ok(http://127.0.0.1/token): https only false, with loopback true
+endpoint_ok(http://[::1]:9000/token): https only false, with loopback true
+endpoint_ok(http://localhost.attacker.example/token): https only false, with loopback false
+endpoint_ok(http://127.0.0.1.attacker.example/): https only false, with loopback false
+endpoint_ok(http://192.168.1.1/): https only false, with loopback false
+endpoint_ok(https://as.example/token#frag): https only false, with loopback false
+endpoint_ok(https://as.example/to ken): https only false, with loopback false
+endpoint_ok(ftp://as.example/): https only false, with loopback false
+endpoint_ok(https://): https only false, with loopback false
+endpoint_ok(HTTPS://AS.EXAMPLE/token): https only true, with loopback true
+-- the authorization request
+endpoint: https://idp.example/authorize
+  response_type: code
+  client_id: client-1
+  redirect_uri: https://app.example/callback
+  scope: openid email
+  state: 43 characters
+  code_challenge: 43 characters
+  code_challenge_method: S256
+  nonce: 43 characters
+  prompt: login
+  login_hint: a b&c=d
+verifier: 43 characters; the challenge is BASE64URL(SHA256(verifier)): true
+state in the URL is the pending state: true
+a second request has another state, nonce and verifier: true
+RFC 7636 Appendix B challenge: E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM
+without openid there is no nonce: true
+an endpoint with a query keeps it: true
+pending, printed: Pending { state: <secret>, nonce: Some(<secret>), code_verifier: <secret>, redirect_uri: [104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 112, 46, 101, 120, 97, 109, 112, 108, 101, 47, 99, 97, 108, 108, 98, 97, 99, 107] }
+client, printed: Client { client_id: [99, 108, 105, 101, 110, 116, 45, 49], client_secret: Some(<secret>), auth: Basic, authorization_endpoint: [104, 116, 116, 112, 115, 58, 47, 47, 105, 100, 112, 46, 101, 120, 97, 109, 112, 108, 101, 47, 97, 117, 116, 104, 111, 114, 105, 122, 101], token_endpoint: [104, 116, 116, 112, 115, 58, 47, 47, 105, 100, 112, 46, 101, 120, 97, 109, 112, 108, 101, 47, 116, 111, 107, 101, 110], redirect_uri: [104, 116, 116, 112, 115, 58, 47, 47, 97, 112, 112, 46, 101, 120, 97, 109, 112, 108, 101, 47, 99, 97, 108, 108, 98, 97, 99, 107], scopes: [[111, 112, 101, 110, 105, 100], [101, 109, 97, 105, 108]], issuer: Some([104, 116, 116, 112, 115, 58, 47, 47, 105, 100, 112, 46, 101, 120, 97, 109, 112, 108, 101]), require_iss: true, allow_http_loopback: false }
+extra parameter response_type: client configuration: an extra parameter has a name this client sets itself
+extra parameter code_challenge_method: client configuration: an extra parameter has a name this client sets itself
+extra parameter redirect_uri: client configuration: an extra parameter has a name this client sets itself
+extra parameter request_uri: client configuration: an extra parameter has a name this client sets itself
+extra parameter an empty name: client configuration: an extra parameter has a name this client sets itself
+an http token endpoint: client configuration: the token endpoint is not an https URL without fragment
+an authorization endpoint with a fragment: client configuration: the authorization endpoint is not an https URL without fragment
+a redirect URI with a fragment: client configuration: the redirect URI has a fragment, a space or a byte outside ASCII
+a relative redirect URI: client configuration: the redirect URI is not absolute
+Basic authentication without a secret: client configuration: the client authenticates with a secret but has none
+a scope with a space: client configuration: a scope is not a scope token
+an empty client id: client configuration: the client id is empty
+-- the callback
+code and state: ok, a code of 3 bytes, printed as <secret>
+with the issuer: ok, a code of 3 bytes, printed as <secret>
+another issuer: the authorization response names another issuer, or none where one is required
+another state: the state of the authorization response is not this session's
+a prefix of the state: the state of the authorization response is not this session's
+no state: the state of the authorization response is not this session's
+an empty state: the state of the authorization response is not this session's
+state twice: malformed authorization response: a parameter is repeated
+code twice: malformed authorization response: a parameter is repeated
+no code: malformed authorization response: neither code nor error
+an empty code: malformed authorization response: the code is empty
+access_denied: authorization refused: access_denied (The user said no)
+an error with another state: the state of the authorization response is not this session's
+an error with control characters: authorization refused: bad??X-Injected: 1 (?[31mred)
+code and error: malformed authorization response: both code and error
+a broken percent escape: malformed authorization response: the query is not form-encoded
+a truncated percent escape: malformed authorization response: the query is not form-encoded
+an implicit-flow response: malformed authorization response: neither code nor error
+iss required and absent: the authorization response names another issuer, or none where one is required
+iss required and present: ok, a code of 3 bytes, printed as <secret>
+a query of over 8192 bytes: malformed authorization response: the query is longer than 8192 bytes
+the provider's metadata asks for iss: true; the client requires it: true
+-- the token endpoint
+exchange, Basic authentication: ok type=Bearer expires_in=Some(3600) refresh=true id_token=true
+  the form: ["grant_type", "code", "redirect_uri", "code_verifier"]; Basic header: true
+  tokens, printed: Tokens { access_token: <secret>, token_type: [66, 101, 97, 114, 101, 114], expires_in: Some(3600), refresh_token: Some(<secret>), scope: Some([111, 112, 101, 110, 105, 100, 32, 101, 109, 97, 105, 108]), id_token: Some(<secret>) }
+the same code again: the token endpoint answered 400: invalid_grant (unknown or used code)
+exchange, secret in the body: ok type=Bearer expires_in=Some(3600) refresh=true id_token=true
+  the form: ["grant_type", "code", "redirect_uri", "code_verifier", "client_id", "client_secret"]; Basic header: false
+a wrong client secret: the token endpoint answered 401: invalid_client (client authentication failed)
+a code with another session's verifier: the token endpoint answered 400: invalid_grant (PKCE verification failed)
+another redirect URI in the token request: the token endpoint answered 400: invalid_grant (the code was issued to another client or redirect URI)
+a public client: ok type=Bearer expires_in=Some(3600) refresh=true id_token=true
+  the form: ["grant_type", "code", "redirect_uri", "code_verifier", "client_id"]; Basic header: false
+status 500 with HTML: the token endpoint answered 500 without an OAuth error
+status 200 with HTML: bad token response: not one JSON object of type application/json
+a repeated member: bad token response: not one JSON object of type application/json
+no access_token: bad token response: no access_token
+no token_type: bad token response: no token_type
+token_type mac: bad token response: a token_type other than Bearer
+token_type bearer in lower case: ok type=bearer expires_in=Some(3600) refresh=true id_token=true
+expires_in as a string: ok type=Bearer expires_in=Some(3600) refresh=true id_token=true
+expires_in negative: bad token response: expires_in is out of range
+the provider is down: request failed: connect: connection refused
+-- refresh
+refresh: ok type=Bearer expires_in=Some(3600) refresh=true id_token=false
+  the form: ["grant_type", "refresh_token"]
+the old refresh token again (it was rotated): the token endpoint answered 400: invalid_grant (unknown refresh token??Set-Cookie: x=1)
+refresh with a narrower scope: ok type=Bearer expires_in=Some(3600) refresh=true id_token=false
+refresh with a bad scope: client configuration: a scope is not a scope token
+the provider's metadata issuer: https://idp.example
+-- ID tokens (OpenID Connect Core 3.1.3.7)
+a correct login: ok sub=alice alg=RS256 expires_in=Some(3600)
+step 2: another issuer: ID token: wrong issuer
+step 3: another audience: ID token: wrong audience
+step 3: a second audience the client does not trust: ID token: an audience the client does not trust
+step 4: two trusted audiences, no azp: ID token: several audiences and no azp
+step 4: two trusted audiences, azp is this client: ok sub=alice alg=RS256 expires_in=Some(3600)
+step 5: azp is another client: ID token: azp is not this client
+step 6: the payload replaced after signing: ID token: bad signature
+step 6: the right kid, another key's signature: ID token: the algorithm does not fit the key
+step 6: a kid the provider does not publish: ID token: no key for the token
+step 7: alg none: ID token: unsupported algorithm
+step 7: ES256 when only RS256 is accepted: ID token: algorithm not in the accepted list
+step 7: ES256 when it is accepted: ok sub=alice alg=ES256 expires_in=Some(3600)
+step 7: EdDSA by a key that is not published, under the RSA kid: ID token: the algorithm does not fit the key
+step 8: HS256 keyed with the published keys, RS256 accepted: ID token: algorithm not in the accepted list
+step 8: HS256 keyed with the published keys, HS256 accepted: ID token: bad signature
+step 8: HS256 with the client secret, HS256 accepted: ok sub=alice alg=HS256 expires_in=Some(3600)
+step 8: HS256 with the client secret, RS256 only: ID token: algorithm not in the accepted list
+step 9: expired: ID token: token expired
+step 10: no iat: ID token: no iat
+step 10: iat two minutes in the future: ID token: token issued in the future
+step 10: the same with 180 s of leeway: ok sub=alice alg=RS256 expires_in=Some(3600)
+step 11: another nonce: ID token: nonce is not the one of the request
+step 11: no nonce: ID token: no nonce
+step 12: acr required, absent: ID token: no acr
+step 12: acr required, present: ok sub=alice alg=RS256 expires_in=Some(3600)
+step 12: another acr: ID token: acr is not one of the accepted values
+step 13: max_age, no auth_time: ID token: no auth_time
+step 13: max_age 3600, authenticated 4000 s ago: ID token: the user authenticated too long ago
+step 13: max_age 3600, authenticated 30 s ago: ok sub=alice alg=RS256 expires_in=Some(3600)
+no sub: ID token: no sub
+the expected subject: ok sub=alice alg=RS256 expires_in=Some(3600)
+another subject than expected: ID token: sub is not the expected user
+at_hash of another access token: ID token: at_hash does not match the access token
+no at_hash: ok sub=alice alg=RS256 expires_in=Some(3600)
+no id_token in the response: ID token: the token response has no id_token
+an ID token over max_size: ID token: token too large
+a request without openid: ID token: the request carried no nonce (the scope lacked openid)
+the attacker's callback in the victim's session: the state of the authorization response is not this session's
+  token requests made for it: 0
+an HMAC-signed ID token for a public client: ID token: an HMAC-signed ID token for a client without a secret
+-- the JWK Set cache
+first token: ok (key set fetched 1 times)
+second token, one second later: ok (key set fetched 1 times)
+59 minutes later: ok (key set fetched 1 times)
+60 minutes later: the set is fetched again: ok (key set fetched 2 times)
+an unknown kid, 100 s after the last fetch: ID token: no key for the token (key set fetched 3 times)
+five more tokens with unknown kids within the minute: key set fetched 3 times
+a new kid within the minute: not fetched yet: ID token: no key for the token (key set fetched 3 times)
+the new kid after the minute: ok (key set fetched 4 times)
+the old kid is gone from the set: ID token: no key for the token (key set fetched 5 times)
+keys unreachable, the cached set is fresh: ok (key set fetched 5 times)
+keys unreachable, the cached set is too old: JWK Set: read: timed out (key set fetched 6 times)
+ten seconds later: no new attempt yet: JWK Set: the last fetch failed; not trying again yet (key set fetched 6 times)
+a key set that is not one: JWK Set: the keys of the JWK Set are not an array (key set fetched 7 times)
+the provider is back: ok (key set fetched 8 times)
+requests the provider saw for its keys: 8

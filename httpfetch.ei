@@ -1,0 +1,39 @@
+//! auth/httpfetch: the `oauth.Fetch` that sends requests with eider-http's client. This is the
+//! only module of the package that imports `http`; a program that brings its own `Fetch`
+//! does not need it.
+//!
+//!     let web = pool.system()?                       // verifies servers against the system's CAs
+//!     let fetch = httpfetch.fetcher(web)
+//!     let meta = oidc.discover(fetch, lit("https://idp.example"), oidc.options())?
+//!
+//! Redirects are never followed, whatever the client's own setting: a token request that
+//! followed one would send the authorization code and the client secret to a URL the
+//! provider's metadata did not name (RFC 9700 section 2.1 asks clients not to forward
+//! credentials). A 3xx comes back as a response with that status, which `oauth` and `oidc`
+//! report as an error.
+//!
+//! The client's limits apply (`pool.options()`: 30 s per call, bodies up to 16 MiB). `oauth` and
+//! `oidc` then apply their own, smaller limits to what they parse.
+
+import http
+import http.pool
+import auth.oauth
+
+/// A `Fetch` over `client`. The error text of a failed call is the client's (it names the
+/// host and the reason, never a header or a body).
+pub fn fetcher(client: pool.Client) -> oauth.Fetch uses net, io, clock, threads {
+    |req: oauth.Request| -> Result[oauth.Response, String] {
+        let mut c = pool.call(req.method, req.url).with_max_redirects(0).with_header("Accept", "application/json".bytes())
+        match req.authorization {
+            Some(a) => { c = c.with_header("Authorization", a.expose()) }
+            None => {}
+        }
+        if req.body.len() > 0 || req.content_type.len() > 0 { c = c.with_body(req.content_type, req.body) }
+        let r = client.send(c)?
+        let ct = match r.header("content-type") {
+            Some(v) => v
+            None => List.new()
+        }
+        Ok(oauth.Response(r.status, ct, r.body))
+    }
+}
