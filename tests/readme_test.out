@@ -1,0 +1,12 @@
+jwt: verified, sub=alice
+jwt, another key: bad signature
+jwt, an empty key set: algorithm not in the accepted list
+a key, printed: <secret>
+password: id pbkdf2-sha256, i=600000, 90 characters
+password: right true, wrong false, unknown user false
+password: rehash needed for a current hash: false
+password: rehash needed for a 1000-iteration hash: true
+oidc: discovery: no network in this test
+oidc: the browser goes to a URL of 328 bytes; pending printed: state <secret>, verifier <secret>
+oidc: request failed: no network in this test
+oidc, a forged callback: the state of the authorization response is not this session's

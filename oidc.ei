@@ -4,7 +4,7 @@
 //!
 //!     let meta = oidc.discover(fetch, "https://accounts.example".bytes(), oidc.options())?
 //!     let mut provider = oidc.provider(meta, oidc.options())
-//!     let c = provider.client("my-client-id", "https://app.example/callback").with_scopes(["openid", "email"])
+//!     let c = provider.client("my-client-id", "https://app.example/callback").with_scopes(List["openid", "email"])
 //!     let start = oauth.authorization_request(c, List.new())?
 //!     ...
 //!     let session = provider.complete(fetch, c, pending, query, oidc.id_token_check(), now)?

@@ -3,7 +3,7 @@
 //! Web Keys (RFC 7517). The rules follow RFC 8725 (JWT Best Current Practices).
 //!
 //!     let keys = jwt.keyset().add("2026-12", jwt.Hmac(auth.secret(key_bytes)))
-//!     let mut v = jwt.validation([jwt.HS256])          // the accepted algorithms: no default
+//!     let mut v = jwt.validation(List[jwt.HS256])        // the accepted algorithms: no default
 //!     v.issuer = Some("https://issuer.example".bytes())
 //!     v.audience = Some("my-api".bytes())
 //!     match jwt.verify(token, keys, v) {

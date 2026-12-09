@@ -1,0 +1,164 @@
+// The examples of README.md, compiled and run: every code block of the README is in this
+// file word for word (between the `// README:` marks).
+
+import std.bytes
+import std.time
+import crypto
+import http.pool
+import auth
+import auth.jwt
+import auth.password
+import auth.oauth
+import auth.oidc
+import auth.httpfetch
+
+fn lit(s: str) -> List[u8] { s.bytes() }
+
+fn txt(b: List[u8]) -> String {
+    match String.from_bytes(b) {
+        Ok(s) => s
+        Err(_) => String.from("<not text>")
+    }
+}
+
+// README: jwt-hmac
+fn issue(key: auth.Secret, user: str, now: i64) -> Result[List[u8], String] uses io {
+    let payload = jwt.claims().str("iss", lit("https://app.example")).str("aud", lit("api")).str("sub", lit(user)).int("iat", now).int("exp", now + 900).json()
+    jwt.sign(jwt.HS256, jwt.SignHmac(key), List.new(), payload)
+}
+
+fn check(key: auth.Secret, token: List[u8]) -> Result[List[u8], jwt.Error] uses clock {
+    let mut v = jwt.validation(List[jwt.HS256])       // the algorithms this service accepts
+    v.issuer = Some(lit("https://app.example"))
+    v.audience = Some(lit("api"))
+    v.leeway = 30
+    let c = jwt.verify(token, jwt.single(jwt.Hmac(key)), v)?
+    match c.subject() {
+        Some(sub) => Ok(sub)
+        None => Err(jwt.MissingClaim("sub"))
+    }
+}
+// README: end
+
+// README: jwt-jwks
+fn check_with_jwks(jwks: List[u8], token: List[u8]) -> Result[jwt.Claims, String] uses clock {
+    let keys = jwt.parse_jwks(jwks, jwt.jwk_options())?     // public keys only; "oct" keys are skipped
+    let mut v = jwt.validation(List[jwt.RS256, jwt.ES256])
+    v.issuer = Some(lit("https://idp.example"))
+    v.audience = Some(lit("api"))
+    match jwt.verify(token, keys, v) {
+        Ok(c) => Ok(c)
+        Err(e) => Err(jwt.error_text(e))
+    }
+}
+// README: end
+
+// README: password
+fn register(pw: List[u8]) -> Result[List[u8], password.Error] uses io {
+    password.hash(pw)        // "$pbkdf2-sha256$i=600000$<salt>$<hash>", a new salt each time
+}
+
+fn login(pw: List[u8], stored: Option[List[u8]]) -> bool {
+    match stored {
+        Some(s) => match password.verify(pw, s) {
+            Ok(same) => same
+            Err(_) => false                                  // a stored string that is not a hash: log it
+        }
+        None => password.verify_dummy(pw, password.params())     // unknown user: the same work, then false
+    }
+}
+
+fn upgrade(pw: List[u8], stored: List[u8]) -> Option[List[u8]] uses io {
+    // after a successful login: a hash made with weaker parameters is replaced
+    if !password.needs_rehash(stored, password.params()) { return None }
+    match password.hash(pw) {
+        Ok(h) => Some(h)
+        Err(_) => None
+    }
+}
+// README: end
+
+// README: oidc
+// Once, at start: read the provider's metadata. `p` holds the cache of its keys.
+fn connect(fetch: oauth.Fetch) -> Result[oidc.Provider, oidc.Error] {
+    let meta = oidc.discover(fetch, lit("https://idp.example"), oidc.options())?
+    Ok(oidc.provider(meta, oidc.options()))
+}
+
+fn my_client(p: oidc.Provider, secret: auth.Secret) -> oauth.Client {
+    p.client("my-client-id", "https://app.example/callback").with_secret(secret, oauth.Basic).with_scopes(List["openid", "email"])
+}
+
+// Step 1: send the browser to `url`; keep `pending` in the user's server-side session.
+fn begin(c: oauth.Client) -> Result[oauth.AuthRequest, oauth.Error] uses io {
+    oauth.authorization_request(c, List.new())
+}
+
+// Step 2: the provider redirected back to /callback?<query>. `pending` is the one of step 1,
+// taken out of the session (and removed from it: one use).
+fn finish(p: oidc.Provider, fetch: oauth.Fetch, c: oauth.Client, pending: oauth.Pending, query: List[u8]) -> Result[oidc.Session, oidc.Error] uses clock {
+    let mut prov = p.copy()       // in a server, keep one Provider behind a lock so the key cache is shared
+    let s = prov.complete(fetch, c, pending, query, oidc.id_token_check(), time.unix_seconds())?
+    // s.id is the validated ID token: s.id.subject() with s.id.issuer() identifies the user.
+    // s.tokens.access_token and s.tokens.refresh_token are auth.Secret values.
+    Ok(s)
+}
+// README: end
+
+// README: httpfetch
+fn real_fetch() -> Result[oauth.Fetch, String] uses fs, net, io, clock, threads {
+    let web = pool.system()?            // verifies servers against the operating system's CA bundle
+    Ok(httpfetch.fetcher(web))
+}
+// README: end
+
+fn no_network(req: oauth.Request) -> Result[oauth.Response, String] { Err(String.from("no network in this test")) }
+
+fn main() uses io, clock {
+    let key = auth.secret_str("an HMAC key of at least 32 bytes, from a secret store")
+    let now = time.unix_seconds()
+    let token = issue(key, "alice", now).unwrap()
+    match check(key, token) {
+        Ok(sub) => print("jwt: verified, sub={txt(sub)}")
+        Err(e) => print("jwt: {jwt.error_text(e)}")
+    }
+    match check(auth.secret_str("another HMAC key of at least 32 bytes ........"), token) {
+        Ok(sub) => print("jwt, another key: verified")
+        Err(e) => print("jwt, another key: {jwt.error_text(e)}")
+    }
+    match check_with_jwks(lit(r#"{"keys":[]}"#), token) {
+        Ok(_) => print("jwt, an empty key set: verified")
+        Err(e) => print("jwt, an empty key set: {e}")
+    }
+    print("a key, printed: {key}")
+
+    let pw = lit("correct horse battery staple")
+    let stored = register(pw).unwrap()
+    let head = bytes.split(stored, 36)
+    print("password: id {txt(head[1])}, {txt(head[2])}, {stored.len()} characters")
+    let wrong = login(lit("Tr0ub4dor&3"), Some(stored))
+    print("password: right {login(pw, Some(stored))}, wrong {wrong}, unknown user {login(pw, None)}")
+    print("password: rehash needed for a current hash: {upgrade(pw, stored).is_some()}")
+    let old = password.hash_with(pw, password.Params(1000, 16, 32)).unwrap()
+    print("password: rehash needed for a 1000-iteration hash: {upgrade(pw, old).is_some()}")
+
+    match connect(no_network) {
+        Ok(_) => print("oidc: connected")
+        Err(e) => print("oidc: {oidc.error_text(e)}")
+    }
+    // the same flow against a provider described by hand
+    let meta = oidc.parse_metadata(lit("https://idp.example"), lit(r#"{"issuer":"https://idp.example","authorization_endpoint":"https://idp.example/authorize","token_endpoint":"https://idp.example/token","jwks_uri":"https://idp.example/keys"}"#), oidc.options()).unwrap()
+    let p = oidc.provider(meta, oidc.options())
+    let c = my_client(p, auth.secret_str("client secret"))
+    let a = begin(c).unwrap()
+    let state = txt(a.pending.state.expose())
+    print("oidc: the browser goes to a URL of {a.url.len()} bytes; pending printed: state {a.pending.state}, verifier {a.pending.code_verifier}")
+    match finish(p, no_network, c, a.pending, "code=abc&state={state}".bytes()) {
+        Ok(_) => print("oidc: logged in")
+        Err(e) => print("oidc: {oidc.error_text(e)}")
+    }
+    match finish(p, no_network, c, a.pending, lit("code=abc&state=forged")) {
+        Ok(_) => print("oidc, a forged callback: logged in")
+        Err(e) => print("oidc, a forged callback: {oidc.error_text(e)}")
+    }
+}
