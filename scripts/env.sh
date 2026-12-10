@@ -56,17 +56,19 @@ fi
 toml_value() { sed -n "s/^$1 = \"\(.*\)\"\$/\1/p" "$here/eider.toml" | head -1; }
 pkg_name=$(toml_value name)
 mine=$(tr -d ' \n' < "$here/VERSION")
-series=$(toml_value eider)
+# `eider` is the series, or a floor in it with the next series as ceiling (">=0.10.3, <0.11")
+series=${mine%.*}
+needs=$(toml_value eider)
+case $needs in "$series"|">=$series."*) ;; *) die "VERSION is $mine but eider.toml says eider = \"$needs\" (they share MAJOR.MINOR)" ;; esac
 [ "$(toml_value version)" = "$mine" ] || die "VERSION is $mine but eider.toml's version is $(toml_value version)"
-[ "${mine%.*}" = "$series" ] || die "VERSION is $mine but eider.toml says eider = \"$series\" (they share MAJOR.MINOR)"
 theirs=
 [ -f "$toolchain/VERSION" ] && theirs=$(tr -d ' \n' < "$toolchain/VERSION")
 [ -n "$theirs" ] || die "the toolchain at $toolchain has no VERSION (it is older than Eider 0.1.0); eider-$pkg_name $mine needs Eider $series.x"
 [ "${theirs%.*}" = "$series" ] || die "eider-$pkg_name $mine needs an Eider $series.x toolchain, but $toolchain ($chosen) is Eider $theirs; \`eider toolchain install $series\`, or use the eider-$pkg_name release made for Eider ${theirs%.*} (CHANGELOG.md)"
 # The oldest toolchain of the series this version builds with: auth.password calls crypto.pbkdf2
-# and crypto.scrypt, which packages/crypto has from 0.10.3 on. eider.toml cannot say it (`eider`
-# takes a MAJOR.MINOR or a range of them, no patch), and the compiler's own answer on an older
-# toolchain is "unknown function `crypto.pbkdf2`", so it is said here.
+# and crypto.scrypt, which packages/crypto has from 0.10.3 on. eider.toml says it (`eider =
+# ">=0.10.3, <0.11"`), but Eider 0.10.2 and older do not know a patch floor and call the line
+# "not a toolchain version or range" (E0811), so it is also said here, in words.
 need=0.10.3
 if [ "${theirs%.*}" = "${need%.*}" ] && [ "${theirs##*.}" -lt "${need##*.}" ] 2>/dev/null; then
   die "eider-$pkg_name $mine needs Eider $need or newer (auth.password calls crypto.pbkdf2 and crypto.scrypt, new in $need), but $toolchain ($chosen) is Eider $theirs; \`eider toolchain install $series\`, or use eider-$pkg_name 0.10.0, the last version for Eider $theirs (CHANGELOG.md)"

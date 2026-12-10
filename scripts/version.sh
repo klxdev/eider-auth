@@ -20,7 +20,7 @@ case "${1:-}" in
   check)
     bad=0
     [ "$(of_toml version)" = "$v" ] || { echo "FAIL eider-auth version: eider.toml's version is \`$(of_toml version)\`, VERSION says $v" >&2; bad=1; }
-    [ "$(of_toml eider)" = "$series" ] || { echo "FAIL eider-auth version: eider.toml's eider is \`$(of_toml eider)\`, VERSION says $series" >&2; bad=1; }
+    case "$(of_toml eider)" in "$series"|">=$series."*) true ;; *) false ;; esac || { echo "FAIL eider-auth version: eider.toml's eider is \`$(of_toml eider)\`, VERSION says $series" >&2; bad=1; }
     exit $bad ;;
   sync)
     awk -v v="$v" -v s="$series" '

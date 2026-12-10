@@ -1,9 +1,9 @@
 [package]
 name = "auth"
 version = "0.10.1"
-# the series; within it this version needs Eider 0.10.3 or newer (crypto.pbkdf2, crypto.scrypt),
-# which `eider` cannot say: it takes MAJOR.MINOR, no patch (README, "Using it")
-eider = "0.10"
+# the 0.10 series from 0.10.3 on: auth.password calls crypto.pbkdf2 and crypto.scrypt, new in 0.10.3
+# (a patch floor, which Eider reads from 0.10.3 on; README, "Using it")
+eider = ">=0.10.3, <0.11"
 description = "Authentication: JWT (JWS, JWK), PBKDF2 and scrypt password hashing in PHC format, and an OAuth 2.0 / OpenID Connect client (authorization code with PKCE), on the toolchain's crypto package"
 
 # JWT headers and claims, JWK sets, token responses and discovery documents; json is pure, so it

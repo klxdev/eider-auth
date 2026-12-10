@@ -39,13 +39,11 @@ uses = ["io"]
 ```
 
 eider-auth 0.10.1 needs Eider 0.10.3 or newer: `auth.password` calls `crypto.pbkdf2` and
-`crypto.scrypt`, which the toolchain's crypto package has from 0.10.3 on. eider.toml cannot say so:
-its `eider = "0.10"` names a MAJOR.MINOR series, and a toolchain accepts no patch version there
-(`eider = ">=0.10.3"` is refused by every 0.10 toolchain, E0811). So Eider 0.10.0 to 0.10.2 do not
-answer with E0811 but with ``error[E0112]: unknown function `crypto.pbkdf2` `` (and `crypto.scrypt`,
-`crypto.scrypt_supported`) in password.ei; the source lines the error shows say "needs Eider 0.10.3
-or newer". With an older toolchain, upgrade it (`eider toolchain install 0.10`) or stay on eider-auth
-0.10.0. This package's own scripts check the toolchain's version and say it in words
+`crypto.scrypt`, which the toolchain's crypto package has from 0.10.3 on. eider.toml says so with a
+patch floor, `eider = ">=0.10.3, <0.11"`. Eider 0.10.3 and newer read it; Eider 0.10.0 to 0.10.2 do
+not know the form and refuse the manifest with E0811 ("not a toolchain version or range"). With an
+older toolchain, upgrade it (`eider toolchain install 0.10`) or stay on eider-auth 0.10.0.
+This package's own scripts check the toolchain's version and say it in words
 (`scripts/env.sh`).
 
 The examples below are the functions of `tests/readme_test.ei`, word for word; that test compiles and

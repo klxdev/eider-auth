@@ -10,10 +10,9 @@ For Eider 0.10.3 and later 0.10 toolchains: `auth.password` uses the crypto pack
 signature and its results, hashes stored by 0.10.0 verify unchanged, and `hash` still makes PBKDF2
 hashes.
 
-**Needs Eider 0.10.3.** eider.toml still says `eider = "0.10"`: the key takes a MAJOR.MINOR and no
-patch version, so the compiler cannot refuse an older 0.10 toolchain with E0811. Eider 0.10.0 to
-0.10.2 fail with ``unknown function `crypto.pbkdf2` `` (E0112) in password.ei, on source lines that
-say which toolchain is needed; `scripts/env.sh` checks the version and says it in words. With such a
+**Needs Eider 0.10.3.** eider.toml says `eider = ">=0.10.3, <0.11"`, a patch floor, which Eider
+reads from 0.10.3 on. Eider 0.10.0 to 0.10.2 refuse the manifest with E0811 ("not a toolchain
+version or range"); `scripts/env.sh` checks the version and says it in words. With such a
 toolchain, upgrade it or stay on eider-auth 0.10.0.
 
 - PBKDF2 is computed by the backend (`crypto.pbkdf2`) and no longer by a loop in Eider over its
