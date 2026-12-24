@@ -435,3 +435,7 @@ oidc.ei        discovery, the JWK Set cache, ID token validation
 httpfetch.ei   oauth.Fetch over eider-http's client
 tests/         *_test.ei with their .out, vectors.ei, gen_vectors.py, scrypt_ref.py
 ```
+
+## Licence
+
+Copyright 2026 klxdev. Licensed under the [Apache License, Version 2.0](LICENSE).
